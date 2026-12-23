@@ -28,7 +28,7 @@ test('TelaVideoAdapter builds T2VA / FL2VA / Ref2VA requests', () => {
   assert.equal(t2v.body.frames, 124)
   assert.equal(t2v.body.audio, 'generate')
   assert.equal(t2v.body.stepCache, 'off')
-  assert.equal(t2v.body.facefix, true)
+  assert.equal(t2v.body.facefix, undefined)
   assert.equal(t2v.body.crf, 15)
 
   const fl2v = adapter.buildGenerateRequest(cfg, {

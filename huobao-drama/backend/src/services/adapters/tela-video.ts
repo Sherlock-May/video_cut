@@ -159,7 +159,6 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
       frames,
       spark: 'on',
       stepCache: 'off',
-      facefix: true,
       crf: 15,
       vaeVideoDecQuant: 'auto',
     }

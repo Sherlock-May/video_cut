@@ -33,7 +33,7 @@
    - 自动根据分镜素材切换 `T2VA` / `FL2VA`（首尾帧）/ `Ref2VA`（参考图），并自动将本地参考图上传到 Colab Tela `/api/uploads`。
    - 自动按 `GET /api/models` 优选最高精度底模：首尾帧优先 `FL2VA INT8`，其余优先 `NVFP4 (G4) > Ref2VA INT8 (L4)`。
    - 自动挂载 `pika_h3_flex_ref2va_v1_bf16.safetensors`（强度 `0.9`）增强运动表现与镜头稳定度。
-   - 默认极致画质参数：**720p（`1280×704` / `704×1280`）** + **`stepCache: "off"`** + **`facefix: true`** + **`crf: 15`** + 24fps `17k + 5` 帧数对齐 + 原生音画同步。
+   - 默认极致画质参数：**720p（`1280×704` / `704×1280`）** + **`stepCache: "off"`** + **`crf: 15`** + 24fps `17k + 5` 帧数对齐 + 原生音画同步。
 2. **本地直连放行**：在 `aiConfigs.ts` 中放行 `provider === "tela"` 对 `127.0.0.1` / `localhost` 的健康检查探测（无需 API Key）。
 3. **固定本地地址，换机子无感**：火宝内视频服务地址永久固定为 `http://127.0.0.1:8787`，每次重开 Colab L4 或 G4 只需重跑隧道脚本即可。
 

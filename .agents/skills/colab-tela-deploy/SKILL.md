@@ -56,7 +56,7 @@ description: >-
 ## 5. 与本地火宝短剧（huobao-drama）联动
 - 本仓库 `huobao-drama/` 已二开集成 `tela` 视频适配器（`backend/src/services/adapters/tela-video.ts`）：
   - 视频服务地址固定为 `http://127.0.0.1:8787`，`max_concurrency` 务必设为 **`1`**（防止批量提交在 Tela 排队超过火宝 10 分钟轮询超时）。
-  - 自动上传分镜参考图/首尾帧至 Tela `/api/uploads`，自动优选 `NVFP4 > INT8` 底模并挂载 `pika_h3_flex_ref2va` LoRA，默认输出 **720p + `stepCache: "off"` + `facefix: true` + `crf: 15`**。
+  - 自动上传分镜参考图/首尾帧至 Tela `/api/uploads`，自动优选 `NVFP4 > INT8` 底模并挂载 `pika_h3_flex_ref2va` LoRA，默认输出 **720p + `stepCache: "off"` + `crf: 15`**。
 - 启动 `huobao-drama` 后端时，如需直连 Google AI Studio（免费文本模型 `gemini-3.5-flash-lite`），需设置：
   `NODE_USE_ENV_PROXY=1 HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 NO_PROXY=127.0.0.1,localhost`。
 - 若只用 Gemini 客户端手动出图、未买生图 API Key，需在数据库保留一条启用的 `image` 占位配置，否则创建新集会被前置校验拦截。
