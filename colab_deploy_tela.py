@@ -76,6 +76,13 @@ downloads = [
     ),
     ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_int8_convrot.safetensors", models_dir / "vae" / "minimax"),
     ("Comfy-Org/MiniMax-H3", "vae/minimax_h3_audio_vae_fp32.safetensors", models_dir / "vae" / "minimax"),
+    # H3-Image 文生图/图生图模型与图像 VAE
+    (
+        ("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_nvfp4.safetensors", models_dir / "diffusion_models" / "H3-IMAGE")
+        if is_blackwell
+        else ("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors", models_dir / "diffusion_models" / "H3-IMAGE")
+    ),
+    ("Comfy-Org/MiniMax-H3-Image", "vae/minimax_h3_image_vae_fp16.safetensors", models_dir / "vae" / "H3-IMAGE"),
 ]
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 from huggingface_hub import hf_hub_download
