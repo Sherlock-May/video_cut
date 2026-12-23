@@ -1,0 +1,32 @@
+# Python / OS
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+
+# Node / Nuxt
+**/node_modules/
+**/.nuxt/
+**/.output/
+**/dist/
+
+# Huobao Drama 本地运行时数据（含 SQLite API Key、生成图片/视频，严禁提交）
+huobao-drama/data/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+
+# 密钥与环境变量
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_ed25519*
+
+# 本地输出视频/临时文件
+outputs/
+*.mp4
+*.webm
+*.log
