@@ -1,9 +1,13 @@
 import { Hono } from 'hono'
-import { and, eq, inArray, isNull } from 'drizzle-orm'
+import fs from 'node:fs'
+import path from 'node:path'
+import { and, asc, eq, inArray, isNull } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { success, created, now, badRequest } from '../utils/response.js'
 import { toSnakeCase } from '../utils/transform.js'
 import { logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
+import { getAbsolutePath } from '../utils/storage.js'
+import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 
 const app = new Hono()
 
@@ -213,6 +217,7 @@ app.put('/:id', async (c) => {
     time: 'time', atmosphere: 'atmosphere', result: 'result',
     bgm_prompt: 'bgmPrompt', sound_effect: 'soundEffect',
     video_url: 'videoUrl',
+    first_frame_image: 'firstFrameImage',
   }
 
   const updates: Record<string, any> = { updatedAt: now() }
@@ -240,6 +245,45 @@ app.put('/:id', async (c) => {
     propIds: body.prop_ids,
   })
   return success(c)
+})
+
+// POST /storyboards/:id/extract-prev-tail — 抽取上一镜视频尾帧作为当前分镜首帧图
+app.post('/:id/extract-prev-tail', async (c) => {
+  const id = Number(c.req.param('id'))
+  const [current] = await db.select().from(schema.storyboards).where(eq(schema.storyboards.id, id))
+  if (!current) return badRequest(c, '镜头不存在')
+
+  const siblings = await db.select().from(schema.storyboards)
+    .where(eq(schema.storyboards.episodeId, current.episodeId))
+    .orderBy(asc(schema.storyboards.storyboardNumber), asc(schema.storyboards.id))
+  const idx = siblings.findIndex(s => s.id === id)
+  const prev = idx > 0 ? siblings[idx - 1] : null
+  if (!prev?.videoUrl) return badRequest(c, '上一镜尚未生成视频，无法抽取尾帧')
+
+  const { ffmpeg: ffmpegOk } = await checkFfmpegSuite()
+  if (!ffmpegOk) return badRequest(c, 'FFmpeg 不可用，无法抽取尾帧')
+
+  const videoAbs = getAbsolutePath(prev.videoUrl)
+  if (!fs.existsSync(videoAbs)) return badRequest(c, '上一镜视频文件不存在')
+
+  const outRel = `static/images/tail-sb-${id}-${Date.now()}.png`
+  const outAbs = getAbsolutePath(outRel)
+  await fs.promises.mkdir(path.dirname(outAbs), { recursive: true })
+
+  await new Promise<void>((resolve, reject) => {
+    ffmpeg(videoAbs)
+      .inputOptions(['-sseof', '-0.12'])
+      .outputOptions(['-vframes', '1', '-q:v', '2'])
+      .output(outAbs)
+      .on('end', () => resolve())
+      .on('error', reject)
+      .run()
+  })
+
+  await db.update(schema.storyboards)
+    .set({ firstFrameImage: outRel, updatedAt: now() })
+    .where(eq(schema.storyboards.id, id))
+  return success(c, { first_frame_image: outRel })
 })
 
 // DELETE /storyboards/:id

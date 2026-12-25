@@ -624,6 +624,24 @@
                       <span v-else>{{ locale.startsWith('zh') ? '补词' : 'Prompt' }}</span>
                     </button>
                   </div>
+                  <div class="shot-batch-actions" style="margin-top: 6px;">
+                    <button
+                      type="button"
+                      class="btn shot-batch-bind-btn"
+                      style="flex: 1;"
+                      :disabled="batchFirstFrameRunning || !sbs.length"
+                      @click="batchFirstFrames"
+                    >
+                      <Loader2 v-if="batchFirstFrameRunning" :size="12" class="animate-spin" />
+                      <span>
+                        {{ batchFirstFrameRunning
+                          ? (locale.startsWith('zh') ? '批量生首帧中...' : 'Generating...')
+                          : (selectedVideoSbIds.length
+                            ? (locale.startsWith('zh') ? `批量生首帧 (${selectedVideoSbIds.length} 镜)` : `Gen First Frames (${selectedVideoSbIds.length})`)
+                            : (locale.startsWith('zh') ? '批量生首帧 (GPT)' : 'Batch First Frames')) }}
+                      </span>
+                    </button>
+                  </div>
                   <button
                     type="button"
                     class="btn shot-batch-bind-btn"
@@ -884,6 +902,63 @@
                         {{ locale.startsWith('zh') ? '去选材' : 'Pick Assets' }}
                       </button>
                     </div>
+                  </div>
+                </section>
+
+                <!-- First-Frame Keyframe Card (Scheme B: GPT Keyframe -> Tela FL2VA) -->
+                <section v-if="selectedSb" class="ws-card" style="padding: 12px 14px; margin-top: 10px;">
+                  <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap;">
+                    <div style="display: flex; align-items: center; gap: 8px;">
+                      <strong style="font-size: 13px;">{{ locale.startsWith('zh') ? '首帧剧照 (FL2VA)' : 'First Frame (FL2VA)' }}</strong>
+                      <span style="font-size: 11px; color: var(--text-muted);">
+                        {{ (selectedSb.first_frame_image || selectedSb.firstFrameImage)
+                          ? (locale.startsWith('zh') ? '已启用 · 生视频自动走首帧模式' : 'Active · Uses FL2VA')
+                          : (locale.startsWith('zh') ? '未设置 · 生视频默认走多参考图' : 'Unset · Uses Ref2VA') }}
+                      </span>
+                    </div>
+                    <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        :disabled="pendingFirstFrameIds.includes(selectedSb.id)"
+                        @click="genShotFirstFrame(selectedSb)"
+                      >
+                        <Loader2 v-if="pendingFirstFrameIds.includes(selectedSb.id)" :size="11" class="animate-spin" />
+                        <span>{{ (selectedSb.first_frame_image || selectedSb.firstFrameImage) ? (locale.startsWith('zh') ? '重抽首帧' : 'Regen') : (locale.startsWith('zh') ? '生成首帧' : 'Gen First Frame') }}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="pendingFirstFrameIds.includes(selectedSb.id)"
+                        @click="usePrevTailAsFirstFrame(selectedSb)"
+                      >
+                        {{ locale.startsWith('zh') ? '用上一镜尾帧' : 'Use Prev Tail' }}
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        :disabled="pendingFirstFrameIds.includes(selectedSb.id)"
+                        @click="uploadShotFirstFrame(selectedSb)"
+                      >
+                        {{ locale.startsWith('zh') ? '上传' : 'Upload' }}
+                      </button>
+                      <button
+                        v-if="selectedSb.first_frame_image || selectedSb.firstFrameImage"
+                        type="button"
+                        class="btn btn-sm"
+                        @click="clearShotFirstFrame(selectedSb)"
+                      >
+                        {{ locale.startsWith('zh') ? '清除' : 'Clear' }}
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="selectedSb.first_frame_image || selectedSb.firstFrameImage" style="display: flex; align-items: center; gap: 10px;">
+                    <img
+                      :src="assetImageSrc({ imageUrl: selectedSb.first_frame_image || selectedSb.firstFrameImage })"
+                      alt="first-frame"
+                      style="max-height: 140px; max-width: 260px; border-radius: 8px; object-fit: cover; border: 1px solid var(--border); cursor: pointer;"
+                      @click="openImageViewer(assetImageSrc({ imageUrl: selectedSb.first_frame_image || selectedSb.firstFrameImage }), locale.startsWith('zh') ? '首帧剧照' : 'First Frame')"
+                    />
                   </div>
                 </section>
               </div>
@@ -1568,6 +1643,8 @@ const pendingStylingImageIds = ref([])
 const pendingSceneImageIds = ref([])
 const pendingPropImageIds = ref([])
 const pendingVideoIds = ref([])
+const pendingFirstFrameIds = ref([])
+const batchFirstFrameRunning = ref(false)
 const failedVideoMessages = ref({})
 // 任务列表面板：顶栏按钮触发的右侧抽屉,按集聚合 sys_task + video_merges
 const genTasks = ref([])
@@ -4209,13 +4286,133 @@ function uploadAssetImage(kind, id) {
   })
 }
 
+function buildFirstFramePrompt(sb) {
+  const raw = (resolveVideoPromptRefs(sb) || sb.image_prompt || sb.description || sb.title || '').trim()
+  if (!raw) return ''
+  // 截断多镜头时间轴（仅保留开场第一幕，避免 GPT 画成四宫格分镜图）
+  const cut = raw
+    .split(/(?=\n\s*(?:[3-9]\d*\s*-\s*\d+\s*秒|【镜头\s*[2-9]|镜头\s*[2-9]))/)[0]
+    .replace(/^\s*0\s*-\s*\d+\s*秒[：:]\s*/gm, '')
+    .replace(/【镜头\s*1】/g, '')
+    .trim()
+  const atmo = sb.atmosphere ? `氛围：${sb.atmosphere}。` : ''
+  return `请生成单张完整的电影宽屏单帧剧照（仅该镜头的开场第一帧画面），严禁四宫格、严禁多格拼图或分屏、画面中不要出现任何文字和字幕。${atmo}${cut || raw}`
+}
+
+async function genShotFirstFrame(sb, opts = {}) {
+  const prompt = buildFirstFramePrompt(sb)
+  if (!prompt) {
+    if (!opts.silent) toast.error(locale.value.startsWith('zh') ? '请先填写分镜描述或视频提示词' : 'Prompt required')
+    return
+  }
+  const refs = getShotReferenceImages(sb)
+  const size = dramaAspectRatio.value === '9:16' ? '1024x1536' : dramaAspectRatio.value === '1:1' ? '1024x1024' : '1536x1024'
+  try {
+    if (!pendingFirstFrameIds.value.includes(sb.id)) pendingFirstFrameIds.value.push(sb.id)
+    const gen = await taskAPI.generate({
+      type: 'image',
+      storyboard_id: sb.id,
+      drama_id: dramaId,
+      frame_type: 'first_frame',
+      prompt,
+      size,
+      reference_images: refs.length ? refs : undefined,
+      model: bareModelName(imageModel.value) || undefined,
+      config_id: ownerConfigId(imageModelOptions.value, imageModel.value),
+    })
+    if (!opts.silent) toast.success(locale.value.startsWith('zh') ? '首帧剧照生成中...' : 'Generating first frame...')
+    if (gen?.id) {
+      for (let i = 0; i < 60; i++) {
+        await sleep(3000)
+        try {
+          const res = await taskAPI.get(gen.id)
+          if (res?.status === 'completed') {
+            await refresh()
+            if (!opts.silent) toast.success(locale.value.startsWith('zh') ? '首帧剧照已生成' : 'First frame ready')
+            break
+          }
+          if (res?.status === 'failed') {
+            if (!opts.silent) toastError(res?.error_msg || res?.errorMsg || '首帧生成失败')
+            break
+          }
+        } catch {}
+      }
+    }
+  } catch (e) {
+    if (!opts.silent) toastError(e)
+  } finally {
+    pendingFirstFrameIds.value = pendingFirstFrameIds.value.filter(id => id !== sb.id)
+  }
+}
+
+async function batchFirstFrames() {
+  const targets = selectedVideoSbIds.value.length
+    ? sbs.value.filter(s => selectedVideoSbIds.value.includes(s.id))
+    : sbs.value.filter(s => !(s.first_frame_image || s.firstFrameImage))
+  if (!targets.length) {
+    toast.info(locale.value.startsWith('zh') ? '所有分镜均已有首帧剧照（可勾选指定分镜重抽）' : 'All shots already have first frames')
+    return
+  }
+  batchFirstFrameRunning.value = true
+  toast.success(locale.value.startsWith('zh') ? `开始批量生成 ${targets.length} 镜首帧剧照...` : `Generating ${targets.length} first frames...`)
+  try {
+    for (const sb of targets) {
+      await genShotFirstFrame(sb, { silent: true })
+    }
+    await refresh()
+    toast.success(locale.value.startsWith('zh') ? '批量首帧剧照生成完成' : 'Batch first frames done')
+  } finally {
+    batchFirstFrameRunning.value = false
+  }
+}
+
+async function usePrevTailAsFirstFrame(sb) {
+  try {
+    if (!pendingFirstFrameIds.value.includes(sb.id)) pendingFirstFrameIds.value.push(sb.id)
+    await storyboardAPI.extractPrevTail(sb.id)
+    await refresh()
+    toast.success(locale.value.startsWith('zh') ? '已抽取上一镜尾帧作为本镜首帧' : 'Extracted previous tail frame')
+  } catch (e) {
+    toastError(e)
+  } finally {
+    pendingFirstFrameIds.value = pendingFirstFrameIds.value.filter(id => id !== sb.id)
+  }
+}
+
+function uploadShotFirstFrame(sb) {
+  pickFile('image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp', async (file) => {
+    try {
+      if (!pendingFirstFrameIds.value.includes(sb.id)) pendingFirstFrameIds.value.push(sb.id)
+      const res = await uploadAPI.image(file)
+      await storyboardAPI.update(sb.id, { first_frame_image: res.path })
+      await refresh()
+      toast.success(locale.value.startsWith('zh') ? '首帧图已上传' : 'First frame uploaded')
+    } catch (e) {
+      toastError(e)
+    } finally {
+      pendingFirstFrameIds.value = pendingFirstFrameIds.value.filter(id => id !== sb.id)
+    }
+  })
+}
+
+async function clearShotFirstFrame(sb) {
+  try {
+    await storyboardAPI.update(sb.id, { first_frame_image: null })
+    await refresh()
+    toast.success(locale.value.startsWith('zh') ? '已清除首帧，将使用多参考图模式' : 'First frame cleared')
+  } catch (e) {
+    toastError(e)
+  }
+}
+
 async function genVid(sb, opts = {}) {
   if (!opts.forceNew && canRecoverVideo(sb.id)) return recoverVideo(sb)
   const latest = latestVideoTask(sb.id)
   const forceNew = opts.forceNew || latest?.status === 'failed'
   if (forceNew && !window.confirm(t('episode.recovery.confirmNew'))) return
-  const referenceImages = getShotReferenceImages(sb)
-  // 参考素材完全来自分镜绑定的角色/场景/道具图片
+  const firstFrame = (sb.first_frame_image || sb.firstFrameImage || '').trim()
+  const referenceImages = firstFrame ? [] : getShotReferenceImages(sb)
+  // 有首帧剧照时走首帧生视频（FL2VA），否则回退多参考图模式（Ref2VA）
   const params = {
     storyboard_id: sb.id,
     drama_id: dramaId,
@@ -4225,9 +4422,9 @@ async function genVid(sb, opts = {}) {
     generate_audio: true,
     model: bareModelName(videoModel.value) || undefined,
     config_id: ownerConfigId(videoModelOptions.value, videoModel.value),
-    reference_image_urls: referenceImages,
+    ...(firstFrame ? { first_frame_url: firstFrame } : { reference_image_urls: referenceImages }),
   }
-  if (!params.prompt && !referenceImages.length) {
+  if (!params.prompt && !firstFrame && !referenceImages.length) {
     toast.error(t('episode.vid.needRefOrPrompt'))
     return
   }

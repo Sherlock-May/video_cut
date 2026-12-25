@@ -65,6 +65,7 @@ export const storyboardAPI = {
   create: (data: any) => api.post('/storyboards', data),
   update: (id: number, data: any) => api.put(`/storyboards/${id}`, data),
   del: (id: number) => api.del(`/storyboards/${id}`),
+  extractPrevTail: (id: number) => api.post(`/storyboards/${id}/extract-prev-tail`),
 }
 
 export const characterAPI = {
