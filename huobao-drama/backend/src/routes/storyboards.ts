@@ -1,15 +1,77 @@
 import { Hono } from 'hono'
-import fs from 'node:fs'
-import path from 'node:path'
+import { Agent } from '@mastra/core/agent'
+import { getModel } from '../agents/index.js'
+import { getConfigById } from '../services/ai.js'
+import { extractTail, recommendSingle, runInput, runs, singleFrameInput, startRun } from '../services/tela-run.js'
+import { safeTaskError } from '../services/video-download.js'
+import { availableModes, parseRecommendation, recommendationInput, recommendationInstructions, recommendationPrompt } from '../services/tela-recommend.js'
 import { and, asc, eq, inArray, isNull } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { success, created, now, badRequest } from '../utils/response.js'
 import { toSnakeCase } from '../utils/transform.js'
 import { logTaskPayload, logTaskStart, logTaskSuccess } from '../utils/task-logger.js'
-import { getAbsolutePath } from '../utils/storage.js'
-import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 
 const app = new Hono()
+
+app.post('/recommend-frame', async c => {
+  const parsed = singleFrameInput.safeParse(await c.req.json())
+  if (!parsed.success) return badRequest(c, '分镜信息不完整')
+  const { current } = parsed.data
+  if (!current.prompt.trim() && !current.description.trim()) return badRequest(c, '请填写当前镜头的提示词或画面描述')
+  try {
+    return success(c, await recommendSingle(parsed.data))
+  } catch { return badRequest(c, '视觉分析失败，请检查首帧、绑定素材和文本模型的图片识别能力') }
+})
+
+app.post('/tela-run', async c => {
+  const parsed = runInput.safeParse(await c.req.json())
+  if (!parsed.success) return badRequest(c, '请检查分镜时长、模型和本地参考素材：' + parsed.error.issues[0].path.join('.'))
+  try { return success(c, await startRun(parsed.data)) }
+  catch (error) { return badRequest(c, safeTaskError(error)) }
+})
+
+app.get('/tela-run/:episode', c => success(c, runs.get(Number(c.req.param('episode'))) || { running: false, items: [] }))
+app.post('/tela-run/:episode/stop', c => {
+  const run = runs.get(Number(c.req.param('episode')))
+  if (run?.running) run.stopping = true
+  return success(c, run || { running: false, items: [] })
+})
+
+app.post('/recommend-tela', async c => {
+  const parsed = recommendationInput.safeParse(await c.req.json())
+  if (!parsed.success) return badRequest(c, '分镜信息不完整，请检查时长和模型配置')
+  const input = parsed.data
+  if (!input.current.prompt.trim() && !input.current.description.trim()) return badRequest(c, '请先填写当前镜头的视频提示词或画面描述')
+  const configs = schema.aiServiceConfigs
+  const rows = await db.select({ id: configs.id, type: configs.serviceType }).from(configs)
+    .where(inArray(configs.id, [input.video_config_id, input.config_id].filter((id): id is number => !!id)))
+  if (input.config_id && !rows.some(r => r.id === input.config_id && r.type === 'text')) return badRequest(c, '请选择有效的文本模型')
+  const video = rows.some(r => r.id === input.video_config_id && r.type === 'video') && await getConfigById(input.video_config_id)
+  if (!video || video.provider !== 'tela') return badRequest(c, '请先选择已启用的 Tela 视频服务')
+  let modes: string[]
+  try {
+    const response = await fetch(video.baseUrl.replace(/\/+$/, '') + '/api/models', {
+      signal: AbortSignal.timeout(5000),
+      headers: video.apiKey ? { Authorization: 'Bearer ' + video.apiKey } : {},
+    })
+    if (!response.ok) throw new Error()
+    const { djModes } = await response.json() as { djModes?: string[] }
+    modes = availableModes(input, Array.isArray(djModes) ? djModes : [])
+  } catch {
+    return badRequest(c, '无法读取 Tela 模块，请检查视频服务连接')
+  }
+  if (modes.length === 1) return success(c, { mode: 'auto', reason: '当前只有默认 Pika 可用，未调用文本模型。' })
+  try {
+    const agent = new Agent({
+      id: 'tela-recommend', name: 'H3 模式推荐', instructions: recommendationInstructions,
+      model: await getModel(undefined, input.model, input.config_id),
+    })
+    const result = await agent.generate(recommendationPrompt(input, modes), { abortSignal: AbortSignal.timeout(60000) })
+    return success(c, parseRecommendation(result.text, modes))
+  } catch {
+    return badRequest(c, '文本模型未返回有效推荐，请检查文本配置或重试')
+  }
+})
 
 function normalizeCharacterStylingsInput(raw: unknown): Map<number, number | null> {
   const map = new Map<number, number | null>()
@@ -254,32 +316,16 @@ app.post('/:id/extract-prev-tail', async (c) => {
   if (!current) return badRequest(c, '镜头不存在')
 
   const siblings = await db.select().from(schema.storyboards)
-    .where(eq(schema.storyboards.episodeId, current.episodeId))
+    .where(and(eq(schema.storyboards.episodeId, current.episodeId), isNull(schema.storyboards.deletedAt)))
     .orderBy(asc(schema.storyboards.storyboardNumber), asc(schema.storyboards.id))
   const idx = siblings.findIndex(s => s.id === id)
   const prev = idx > 0 ? siblings[idx - 1] : null
-  if (!prev?.videoUrl) return badRequest(c, '上一镜尚未生成视频，无法抽取尾帧')
+  const video = prev?.videoUrl || prev?.composedVideoUrl
+  if (!video) return badRequest(c, '上一镜尚未生成视频，无法抽取尾帧')
 
-  const { ffmpeg: ffmpegOk } = await checkFfmpegSuite()
-  if (!ffmpegOk) return badRequest(c, 'FFmpeg 不可用，无法抽取尾帧')
-
-  const videoAbs = getAbsolutePath(prev.videoUrl)
-  if (!fs.existsSync(videoAbs)) return badRequest(c, '上一镜视频文件不存在')
-
-  const outRel = `static/images/tail-sb-${id}-${Date.now()}.png`
-  const outAbs = getAbsolutePath(outRel)
-  await fs.promises.mkdir(path.dirname(outAbs), { recursive: true })
-
-  await new Promise<void>((resolve, reject) => {
-    ffmpeg(videoAbs)
-      .inputOptions(['-sseof', '-0.12'])
-      .outputOptions(['-vframes', '1', '-q:v', '2'])
-      .output(outAbs)
-      .on('end', () => resolve())
-      .on('error', reject)
-      .run()
-  })
-
+  let outRel: string
+  try { outRel = await extractTail(id, video) }
+  catch (error) { return badRequest(c, (error as Error).message) }
   await db.update(schema.storyboards)
     .set({ firstFrameImage: outRel, updatedAt: now() })
     .where(eq(schema.storyboards.id, id))

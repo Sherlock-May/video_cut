@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { TelaVideoAdapter, alignTelaFrames, resolveTelaSize } from '../src/services/adapters/tela-video.js'
+import { TelaVideoAdapter, alignTelaFrames, resolveTelaSize, resolveTelaPreferredAssets, validateTelaOptions } from '../src/services/adapters/tela-video.js'
 
 const cfg = {
   provider: 'tela',
@@ -8,6 +8,42 @@ const cfg = {
   apiKey: '',
   model: 'MiniMax-H3-Tela',
 }
+
+test('H3 模式按素材校验，不允许将服务器路径当作控制素材', () => {
+  assert.ok(validateTelaOptions('pi4', undefined, false, 2, false))
+  assert.ok(validateTelaOptions('tao', 'static/videos/../bad.mp4', false, 1, false))
+  assert.ok(validateTelaOptions('control', '/etc/file.mp4', false, 1, false))
+  assert.ok(validateTelaOptions('fast', undefined, true, 1, false))
+  assert.equal(validateTelaOptions('control', 'static/uploads/a.mp4', false, 2, false), undefined)
+})
+
+test('π-H3 使用 FL2VA 而非 Pika，未安装模块拒绝降级', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    checkpoints: ['ref2va-nvfp4', 'fl2va_pruned_int8'].map(absPath => ({ absPath })),
+    loras: [{ absPath: 'pika_h3_flex_fl2va' }], djModes: ['pi4'],
+  }))
+  assert.equal((await resolveTelaPreferredAssets(cfg.baseUrl, true)).loras?.[0].absPath, 'pika_h3_flex_fl2va')
+  assert.deepEqual(await resolveTelaPreferredAssets(cfg.baseUrl, false, 'pi4'), { checkpoint: 'fl2va_pruned_int8' })
+  await assert.rejects(resolveTelaPreferredAssets(cfg.baseUrl, false, 'fast'), /DJ_MODULES/)
+})
+
+test('特殊模式只传对应的生成参数，保留种子 0', () => {
+  const adapter = new TelaVideoAdapter()
+  const build = (telaMode: string, extra = {}) => adapter.buildGenerateRequest(cfg, {
+    id: 1, prompt: '@图片2主角走近', seed: 0, telaMode, ...extra,
+  }).body
+  for (const steps of [2, 4]) {
+    const pi = build('pi' + steps, { firstFrameUrl: '/first.png' })
+    assert.deepEqual([pi.sampler, pi.steps, pi.cfg, pi.seed, pi.prompt], ['piflow', steps, 1, 0, '主角走近'])
+  }
+  const refs = { referenceImageUrls: '["/a.png"]', telaSource: '/clip.mp4' }
+  assert.equal(build('control', refs).djControl, '/clip.mp4')
+  assert.equal(build('tao', refs).canvas, '/clip.mp4')
+  assert.equal(build('tao', refs).audio, undefined)
+  assert.equal(build('fast', refs).steps, 8)
+  assert.equal(build('spectral').djMode, 'spectral')
+  assert.deepEqual(build('seedvr2-7b').upscaler, { model: 'seedvr2-7b', scale: 2 })
+})
 
 test('alignTelaFrames and resolveTelaSize satisfy Tela constraints', () => {
   assert.equal(alignTelaFrames(5), 124)
@@ -69,4 +105,20 @@ test('TelaVideoAdapter parses job submission and polling responses', () => {
   assert.equal(done.status, 'completed')
   assert.equal(done.videoUrl, 'http://127.0.0.1:8787/api/outputs/job-123.mp4')
   assert.equal(done.duration, 5)
+})
+
+test('480P+超分档：生成 480P 并在同一任务追加 RelayVSR 二倍超分，tao 不叠加', () => {
+  const adapter = new TelaVideoAdapter()
+  const sr = adapter.buildGenerateRequest(cfg, {
+    id: 9, prompt: '街口对话', duration: 6, aspectRatio: '16:9', resolution: '480p',
+    referenceImageUrls: JSON.stringify(['/content/a.png']), telaUpscaler: 'relayvsr-x2',
+  })
+  assert.equal(sr.body.width, 832)
+  assert.equal(sr.body.height, 480)
+  assert.deepEqual(sr.body.upscaler, { model: 'relayvsr-x2', scale: 2 })
+  const tao = adapter.buildGenerateRequest(cfg, {
+    id: 10, prompt: '放大', referenceImageUrls: JSON.stringify(['/content/a.png']),
+    telaMode: 'tao', telaSource: '/content/src.mp4', telaUpscaler: 'relayvsr-x2',
+  })
+  assert.equal(tao.body.upscaler, undefined)
 })

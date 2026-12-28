@@ -601,7 +601,7 @@
                     <button
                       type="button"
                       class="btn btn-primary shot-batch-main-btn"
-                      :disabled="!batchDockTargets.length"
+                      :disabled="autoRun.running || !batchDockTargets.length"
                       @click="batchVideos"
                     >
                       <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/></svg>
@@ -629,7 +629,7 @@
                       type="button"
                       class="btn shot-batch-bind-btn"
                       style="flex: 1;"
-                      :disabled="batchFirstFrameRunning || !sbs.length"
+                      :disabled="autoRun.running || batchFirstFrameRunning || !sbs.length"
                       @click="batchFirstFrames"
                     >
                       <Loader2 v-if="batchFirstFrameRunning" :size="12" class="animate-spin" />
@@ -660,6 +660,35 @@
 
               <!-- Middle Column: Shot Description (Top) + Hero Video Prompt Editor (Main) -->
               <div v-if="selectedSb" class="ws-editor-col">
+                <section v-if="selectedVideoConfig?.provider === 'tela' || autoRun.running" class="ws-card h3-run">
+                  <div class="h3-run-line">
+                    <strong><Sparkles :size="15" /> AI 一键跑本集全部分镜</strong>
+                    <template v-if="!autoRun.running">
+                      <button class="btn" :disabled="startingRun || batchFirstFrameRunning || !runCount" @click="startAutoRun('480p')">480P · 极速</button>
+                      <button class="btn btn-primary" :disabled="startingRun || batchFirstFrameRunning || !runCount" title="原生 720P + Spectral 常驻加速，L4 实测 5 秒约 153s，画质细节最佳" @click="startAutoRun('720p')">720P · 高质量</button>
+                      <button class="btn" :disabled="startingRun || batchFirstFrameRunning || !runCount" title="按 720P 规划首帧，480P 生成后 RelayVSR 2 倍超分到约 1664×960，L4 实测 5 秒约 151s" @click="startAutoRun('sr')">480P+超分 · 约1080P</button>
+                      <span>将生成 {{ runCount }} 镜</span>
+                      <label><input v-model="redoAll" type="checkbox" /> 也重做已完成镜头</label>
+                    </template>
+                    <template v-else>
+                      <span>{{ runQualityLabels[autoRun.quality] || autoRun.quality }} · 已处理 {{ runFinished }}/{{ autoRun.items.length }} 镜</span>
+                      <button class="btn btn-sm" :disabled="autoRun.stopping" @click="stopAutoRun">{{ autoRun.stopping ? '当前任务结束后停止' : '停止后续任务' }}</button>
+                    </template>
+                  </div>
+                  <div v-if="currentRunItem" aria-live="polite">分镜 {{ currentRunItem.number }} · {{ currentRunItem.stage }}　{{ frameLabels[currentRunItem.frame] }}　{{ telaLabels[currentRunItem.mode] }}</div>
+                  <details v-if="autoRun.items.length">
+                    <summary>{{ autoRun.running ? '查看进度' : autoRun.stopping ? '已停止' : '本轮结束' }} · {{ runFailed }} 镜失败 · 查看逐镜方案</summary>
+                    <div v-for="item in autoRun.items" :key="item.number" style="margin-top:6px">
+                      <b>分镜 {{ item.number }} · {{ item.stage }}</b>　{{ frameLabels[item.frame] }}　{{ telaLabels[item.mode] }}
+                      <div>{{ item.error || item.reason }}</div>
+                      <details v-if="item.videoPrompt">
+                        <summary>{{ routeLabels[item.route] }} · 查看专用提示词</summary>
+                        <div style="white-space:pre-wrap" v-if="item.imagePrompt">生图 · {{ item.imagePrompt }}</div>
+                        <div style="white-space:pre-wrap">视频 · {{ item.videoPrompt }}</div>
+                      </details>
+                    </div>
+                  </details>
+                </section>
                 <!-- 1. Compact Side-by-Side Shot Description & Atmosphere -->
                 <section class="ws-card ws-desc-card">
                   <header class="nle-inspector-tabs">
@@ -905,18 +934,50 @@
                   </div>
                 </section>
 
+                <section v-if="selectedSb && selectedVideoConfig?.provider === 'tela'" class="ws-card" style="padding:12px 14px;margin-top:10px;flex-shrink:0">
+                  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                    <strong>H3 · 当前镜头</strong>
+                    <select v-model="telaMode" class="input" aria-label="H3 生成模式" style="width:auto;max-width:100%">
+                      <option v-for="(label, key) in telaLabels" :key="key" :value="key">{{ label }}</option>
+                    </select>
+                    <input v-model.number="telaSeed" type="number" min="0" max="2147483647" class="input" aria-label="生成种子" placeholder="随机种子" style="width:130px" />
+                    <button type="button" class="btn btn-sm btn-primary" :disabled="recommending" @click="recommendTela" title="使用顶部文本模型分析当前分镜和前后各一镜">
+                      <Loader2 v-if="recommending" class="animate-spin" :size="13" />
+                      <Sparkles v-else :size="13" />
+                      {{ recommending ? '分析中…' : 'AI 推荐' }}
+                    </button>
+                  </div>
+                  <div v-if="telaSuggestion" aria-live="polite" style="margin-top:10px;font-size:13px;line-height:1.7">
+                    <strong>推荐 {{ telaLabels[telaSuggestion.mode] }}</strong>
+                    <button v-if="telaMode !== telaSuggestion.mode" type="button" class="btn btn-sm" style="margin-left:10px" @click="telaMode = telaSuggestion.mode">应用推荐</button>
+                    <span v-else style="margin-left:10px;color:var(--text-muted)">已选用</span>
+                    <div>{{ telaSuggestion.reason }}</div>
+                  </div>
+                  <div style="margin-top:8px;font-size:12px;color:var(--text-muted)">
+                    <span v-if="telaMode === 'control'">上传姿态、深度或边缘视频（MP4，≤50 MB）<input type="file" accept="video/mp4" @change="uploadControlClip" />{{ controlClip ? '已就绪' : '' }}</span>
+                    <span v-else-if="telaMode === 'tao'">使用当前主视频和参考图，完成后可从历史记录切回原片。</span>
+                    <span v-else-if="telaMode.startsWith('pi')">仅用于文生视频或单首帧。已有多张参考图时请先设置首帧。</span>
+                    <span v-else-if="telaMode !== 'auto'">实验模式需在 Colab 部署对应模块。</span>
+                    <span v-else>种子留空时随机。切换镜头或批量生成时使用默认设置。</span>
+                  </div>
+                </section>
+
                 <!-- First-Frame Keyframe Card (Scheme B: GPT Keyframe -> Tela FL2VA) -->
-                <section v-if="selectedSb" class="ws-card" style="padding: 12px 14px; margin-top: 10px;">
+                <section v-if="selectedSb" class="ws-card" style="padding: 12px 14px; margin-top: 10px;flex-shrink:0">
                   <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap;">
                     <div style="display: flex; align-items: center; gap: 8px;">
-                      <strong style="font-size: 13px;">{{ locale.startsWith('zh') ? '首帧剧照 (FL2VA)' : 'First Frame (FL2VA)' }}</strong>
+                      <strong style="font-size: 13px;">{{ locale.startsWith('zh') ? '首帧剧照' : 'First Frame' }}</strong>
                       <span style="font-size: 11px; color: var(--text-muted);">
-                        {{ (selectedSb.first_frame_image || selectedSb.firstFrameImage)
+                        {{ appliedFrame ? routeLabels[appliedFrame.route] : (selectedSb.first_frame_image || selectedSb.firstFrameImage)
                           ? (locale.startsWith('zh') ? '已启用 · 生视频自动走首帧模式' : 'Active · Uses FL2VA')
                           : (locale.startsWith('zh') ? '未设置 · 生视频默认走多参考图' : 'Unset · Uses Ref2VA') }}
                       </span>
                     </div>
                     <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                      <button v-if="selectedVideoConfig?.provider === 'tela'" class="btn btn-sm" :disabled="frameBusy || autoRun.running || pendingFirstFrameIds.includes(selectedSb.id)" @click="recommendFrame()">
+                        <Sparkles :size="13" /> {{ frameBusy ? '分析中…' : 'AI 首帧推荐' }}
+                      </button>
+                      <button v-if="selectedVideoConfig?.provider === 'tela'" class="btn btn-sm" :disabled="frameBusy || autoRun.running || pendingFirstFrameIds.includes(selectedSb.id)" @click="recommendFrame(true)" title="结合上一镜尾帧和本镜绑定素材，先预览方案">AI 融合首帧</button>
                       <button
                         type="button"
                         class="btn btn-sm btn-primary"
@@ -951,6 +1012,17 @@
                         {{ locale.startsWith('zh') ? '清除' : 'Clear' }}
                       </button>
                     </div>
+                  </div>
+                  <div v-if="shownFrame" aria-live="polite" style="font-size:13px;line-height:1.7;margin-bottom:8px">
+                    <strong>{{ frameLabels[shownFrame.frame] }} · {{ routeLabels[shownFrame.route] }}</strong>
+                    <button v-if="frameAdvice" class="btn btn-sm" style="margin-left:8px" :disabled="autoRun.running || pendingFirstFrameIds.includes(selectedSb.id)" @click="applyFrameAdvice">{{ frameAdvice.imagePrompt ? '应用并生成首帧' : '应用方案' }}</button>
+                    <button v-else class="btn btn-sm" @click="appliedFrame = null">取消本镜增强</button>
+                    <div>{{ shownFrame.reason }}</div>
+                    <details>
+                      <summary>查看专用提示词 · 原分镜不变</summary>
+                      <div v-if="shownFrame.imagePrompt" style="white-space:pre-wrap">生图 · {{ shownFrame.imagePrompt }}</div>
+                      <div style="white-space:pre-wrap">视频 · {{ shownFrame.videoPrompt }}</div>
+                    </details>
                   </div>
                   <div v-if="selectedSb.first_frame_image || selectedSb.firstFrameImage" style="display: flex; align-items: center; gap: 10px;">
                     <img
@@ -3723,20 +3795,7 @@ function gotoGenerateRefAsset(asset) {
 }
 
 function getShotReferenceImages(sb) {
-  const refs = []
-  const pushRef = (value) => {
-    if (!value || refs.includes(value) || refs.length >= refImageLimit.value) return
-    refs.push(value)
-  }
-  const scene = getStoryboardScene(sb)
-  pushRef(scene?.image_url || scene?.imageUrl)
-  for (const char of getStoryboardCharacters(sb)) {
-    pushRef(resolveCharacterForStoryboard(sb, char).imageUrl)
-  }
-  for (const prop of getStoryboardProps(sb)) {
-    pushRef(prop?.image_url || prop?.imageUrl)
-  }
-  return refs
+  return shotAssets(sb).map(a => a.imageUrl)
 }
 
 // 本集全部可绑定素材（场景单选、角色/道具多选），bound 标记是否已绑定
@@ -4181,22 +4240,27 @@ const mentionOptions = computed(() => {
 })
 
 // 按参考图顺序（场景图在前、角色图居中、道具图在后）为 @名字 建立索引映射，供视频提示词引用替换
-function getShotReferenceIndexMap(sb) {
+function shotAssets(sb) {
   const ordered = []
   const seen = new Set()
-  const push = (name, url) => {
+  const push = (name, url, kind) => {
     if (!url || seen.has(url) || ordered.length >= refImageLimit.value) return
     seen.add(url)
-    ordered.push({ name, imageUrl: url })
+    ordered.push({ name, imageUrl: url, label: kind + ' · ' + name })
   }
   const scene = getStoryboardScene(sb)
-  push(scene?.location || '', scene?.image_url || scene?.imageUrl)
+  push(scene?.location || '', scene?.image_url || scene?.imageUrl, '场景')
   for (const char of getStoryboardCharacters(sb)) {
-    push(char.name || '', resolveCharacterForStoryboard(sb, char).imageUrl)
+    const look = resolveCharacterForStoryboard(sb, char)
+    push(char.name || '', look.imageUrl, look.stylingName ? '人物造型（' + look.stylingName + '）' : '人物')
   }
   for (const prop of getStoryboardProps(sb)) {
-    push(prop.name || '', prop?.image_url || prop?.imageUrl)
+    push(prop.name || '', prop?.image_url || prop?.imageUrl, '道具')
   }
+  return ordered
+}
+function getShotReferenceIndexMap(sb) {
+  const ordered = shotAssets(sb)
   const nameToIndex = {}
   ordered.forEach((a, i) => { if (a.name && !(a.name in nameToIndex)) nameToIndex[a.name] = i + 1 })
   return nameToIndex
@@ -4300,12 +4364,12 @@ function buildFirstFramePrompt(sb) {
 }
 
 async function genShotFirstFrame(sb, opts = {}) {
-  const prompt = buildFirstFramePrompt(sb)
+  const prompt = opts.plan?.imagePrompt || buildFirstFramePrompt(sb)
   if (!prompt) {
     if (!opts.silent) toast.error(locale.value.startsWith('zh') ? '请先填写分镜描述或视频提示词' : 'Prompt required')
     return
   }
-  const refs = getShotReferenceImages(sb)
+  const refs = opts.plan?.imageRefs || getShotReferenceImages(sb)
   const size = dramaAspectRatio.value === '9:16' ? '1024x1536' : dramaAspectRatio.value === '1:1' ? '1024x1024' : '1536x1024'
   try {
     if (!pendingFirstFrameIds.value.includes(sb.id)) pendingFirstFrameIds.value.push(sb.id)
@@ -4329,7 +4393,7 @@ async function genShotFirstFrame(sb, opts = {}) {
           if (res?.status === 'completed') {
             await refresh()
             if (!opts.silent) toast.success(locale.value.startsWith('zh') ? '首帧剧照已生成' : 'First frame ready')
-            break
+            return true
           }
           if (res?.status === 'failed') {
             if (!opts.silent) toastError(res?.error_msg || res?.errorMsg || '首帧生成失败')
@@ -4372,6 +4436,7 @@ async function usePrevTailAsFirstFrame(sb) {
     await storyboardAPI.extractPrevTail(sb.id)
     await refresh()
     toast.success(locale.value.startsWith('zh') ? '已抽取上一镜尾帧作为本镜首帧' : 'Extracted previous tail frame')
+    return true
   } catch (e) {
     toastError(e)
   } finally {
@@ -4405,18 +4470,209 @@ async function clearShotFirstFrame(sb) {
   }
 }
 
+const telaMode = ref('auto')
+const telaSeed = ref('')
+const controlClip = ref('')
+const frameLabels = { keep: '复用当前首帧', tail: '用上一镜尾帧', draw: '绘制新首帧', fusion: '融合重绘', refs: '多参考图直出' }
+const routeLabels = { first: 'FL2VA · 严格首帧', anchor: 'Ref2VA · 首帧构图 + 原始素材', refs: 'Ref2VA · 原始素材' }
+const frameAdvice = ref(null)
+const frameBusy = ref(false)
+const appliedFrame = ref(null)
+const shownFrame = computed(() => frameAdvice.value || appliedFrame.value)
+const startingRun = ref(false)
+const autoRun = ref({ running: false, items: [] })
+const redoAll = ref(false)
+const runCount = computed(() => sbs.value.filter(sb => redoAll.value || !hasVid(sb)).length)
+const runFailed = computed(() => autoRun.value.items.filter(item => item.stage === '失败').length)
+const runFinished = computed(() => autoRun.value.items.filter(item => ['完成', '保留', '失败'].includes(item.stage)).length)
+const currentRunItem = computed(() => autoRun.value.items.find(item => !['等待', '保留', '完成', '失败', '已停止'].includes(item.stage)))
+let runPoll
+let pollVersion = 0
+onUnmounted(() => { pollVersion++; clearTimeout(runPoll) })
+watch(epId, id => {
+  redoAll.value = false
+  autoRun.value = { running: false, items: [] }
+  if (id) pollRun(id)
+}, { immediate: true })
+async function pollRun(id) {
+  clearTimeout(runPoll)
+  const version = ++pollVersion
+  const wasRunning = autoRun.value.running
+  const completed = runFinished.value
+  try {
+    const state = await api.get('/storyboards/tela-run/' + id)
+    if (version !== pollVersion || id !== epId.value) return
+    autoRun.value = state
+    if (wasRunning && (completed !== runFinished.value || !state.running)) await refresh()
+  } catch (error) {
+    if (!wasRunning) toastError(error)
+  }
+  if (version === pollVersion && autoRun.value.running) runPoll = setTimeout(() => pollRun(id), 4000)
+}
+const runQualityLabels = { '480p': '480P 极速', '720p': '720P 高质量', sr: '480P+超分' }
+async function startAutoRun(quality) {
+  if (startingRun.value || autoRun.value.running) return
+  const label = quality === '480p' ? '480P 极速 · π-H3 2 步'
+    : quality === 'sr' ? '480P+超分 · 480P 生成后 RelayVSR 2 倍超分（约 1664×960）'
+    : '720P 高质量 · 原生 720P（支持 Spectral 常驻加速）'
+  const scope = redoAll.value ? '重做全部镜头，成功后替换当前主视频' : '仅补未完成镜头，保留已有视频'
+  if (!window.confirm(label + '\n按顺序处理本集 ' + runCount.value + ' 镜，' + scope + '。\n会调用文本模型，按需生成或替换首帧、抽取上一镜尾帧，并消耗 GPU 算力。失败镜头可能重新计费。确认开始？')) return
+  startingRun.value = true
+  try {
+    const id = epId.value
+    const result = await api.post('/storyboards/tela-run', {
+      episode: id, quality, redo: redoAll.value, config_id: chatConfigId() || undefined, model: chatModelOverride() || undefined,
+      imageConfig: ownerConfigId(imageModelOptions.value, imageModel.value) || undefined,
+      imageModel: bareModelName(imageModel.value) || undefined,
+      video_config_id: selectedVideoConfig.value.id, videoModel: bareModelName(videoModel.value) || undefined,
+      shots: sbs.value.map(sb => ({
+        ...shotSummary(sb), id: sb.id, prompt: resolveVideoPromptRefs(sb) || sb.description || '',
+        imagePrompt: buildFirstFramePrompt(sb), images: getShotReferenceImages(sb), labels: shotAssets(sb).map(a => a.label),
+      })),
+    })
+    if (id !== epId.value) return
+    redoAll.value = false
+    autoRun.value = result
+    pollRun(id)
+  } catch (error) { toastError(error) }
+  finally { startingRun.value = false }
+}
+async function stopAutoRun() {
+  const id = epId.value
+  try {
+    await api.post('/storyboards/tela-run/' + id + '/stop', {})
+    if (id === epId.value) pollRun(id)
+  } catch (error) { toastError(error) }
+}
+const telaLabels = {
+  auto: '默认 · Pika 自动匹配', pi2: 'π-H3 1.5 · 2 步预览', pi4: 'π-H3 1.5 · 4 步',
+  spectral: 'Spectral · 渐进加速', fast: 'FastH3 Omni · 8 步', control: 'ControlNet 2.0 · 动作控制',
+  fp16: 'FP16 · 视频解码', tao: 'TaoMate · 当前视频放大 2×',
+  'relayvsr-x2': '生成 + RelayVSR 2×', 'seedvr2-7b': '生成 + SeedVR2 7B Sharp 2×',
+}
+const telaSuggestion = ref(null)
+const recommending = ref(false)
+function shotSummary(sb) {
+  if (!sb) return null
+  return {
+    prompt: sb.video_prompt ?? sb.videoPrompt ?? '', description: sb.description || '',
+    scene: getSceneName(sb), characters: getStoryboardCharacters(sb).map(c => c.name).join('、'),
+    duration: Number(sb.duration || 10),
+  }
+}
+const recommendationContext = computed(() => {
+  const sb = selectedSb.value
+  const shots = sbs.value
+  const i = shots.findIndex(item => item.id === sb?.id)
+  if (i < 0 || selectedVideoConfig.value?.provider !== 'tela') return ''
+  return JSON.stringify({
+    id: sb.id, previous: shotSummary(shots[i - 1]), current: shotSummary(sb), next: shotSummary(shots[i + 1]),
+    first: !!(sb.first_frame_image || sb.firstFrameImage), refs: getShotReferenceImages(sb).length,
+    firstPath: sb.first_frame_image || sb.firstFrameImage, priorPath: getVideoUrl(shots[i - 1]),
+    images: getShotReferenceImages(sb), labels: shotAssets(sb).map(a => a.label), imagePrompt: buildFirstFramePrompt(sb),
+    tail: i > 0 && hasVid(shots[i - 1]),
+    control: !!controlClip.value, video: /^\/?static\/(uploads|videos)\/[\w.-]+\.mp4$/i.test(getVideoUrl(sb) || ''),
+    model: chatModelOverride() || undefined, config_id: chatConfigId() || undefined,
+    video_config_id: selectedVideoConfig.value.id,
+  })
+})
+let recommendationVersion = 0
+watch(recommendationContext, () => {
+  recommendationVersion++
+  frameAdvice.value = null
+  frameBusy.value = false
+  recommending.value = false
+  telaSuggestion.value = null
+})
+async function recommendFrame(forceFusion = false) {
+  if (!recommendationContext.value || frameBusy.value) return
+  const version = recommendationVersion
+  frameBusy.value = true
+  frameAdvice.value = null
+  try {
+    const input = JSON.parse(recommendationContext.value)
+    if (forceFusion && (!input.tail || !input.refs || input.refs > 8)) return toast.info('融合需要上一镜视频和 1 至 8 张参考图，请为融合首帧预留一个位置')
+    input.current.prompt = resolveVideoPromptRefs(selectedSb.value) || input.current.description
+    const result = await api.post('/storyboards/recommend-frame', { ...input, forceFusion })
+    if (version === recommendationVersion) frameAdvice.value = result
+  } catch (error) {
+    if (version === recommendationVersion) toastError(error)
+  } finally {
+    if (version === recommendationVersion) frameBusy.value = false
+  }
+}
+async function applyFrameAdvice() {
+  const plan = frameAdvice.value
+  const sb = selectedSb.value
+  if (!plan || !sb) return
+  const context = () => {
+    const { first, firstPath, ...rest } = JSON.parse(recommendationContext.value || '{}')
+    return JSON.stringify(rest)
+  }
+  const original = context()
+  frameAdvice.value = null
+  if (plan.frame === 'tail' && !await usePrevTailAsFirstFrame(sb)) return
+  if (plan.imagePrompt && !await genShotFirstFrame(sb, { plan })) return
+  await nextTick()
+  if (original !== context()) return toast.info('分镜或素材已变化，请重新分析后应用方案')
+  telaMode.value = plan.mode
+  appliedFrame.value = plan
+}
+async function recommendTela() {
+  if (!recommendationContext.value || recommending.value) return
+  const version = recommendationVersion
+  recommending.value = true
+  telaSuggestion.value = null
+  try {
+    const result = await api.post('/storyboards/recommend-tela', JSON.parse(recommendationContext.value))
+    if (version === recommendationVersion) telaSuggestion.value = result
+  } catch (error) {
+    if (version === recommendationVersion) toastError(error)
+  } finally {
+    if (version === recommendationVersion) recommending.value = false
+  }
+}
+watch(recommendationContext, () => { appliedFrame.value = null })
+watch(() => selectedSb.value?.id, () => {
+  telaMode.value = 'auto'
+  telaSeed.value = ''
+  controlClip.value = ''
+})
+async function uploadControlClip(event) {
+  const file = event.target.files?.[0]
+  const id = selectedSb.value?.id
+  controlClip.value = ''
+  if (!file) return
+  try {
+    const result = await uploadAPI.video(file)
+    if (selectedSb.value?.id === id && event.target.files?.[0] === file) controlClip.value = result.path
+  } catch (error) { toastError(error) }
+}
+
 async function genVid(sb, opts = {}) {
+  if (autoRun.value.running) return toast.info('本集正在自动生成，请先停止后续任务')
   if (!opts.forceNew && canRecoverVideo(sb.id)) return recoverVideo(sb)
   const latest = latestVideoTask(sb.id)
   const forceNew = opts.forceNew || latest?.status === 'failed'
   if (forceNew && !window.confirm(t('episode.recovery.confirmNew'))) return
-  const firstFrame = (sb.first_frame_image || sb.firstFrameImage || '').trim()
+  const useTela = selectedVideoConfig.value?.provider === 'tela' && !opts.silent && sb.id === selectedSb.value?.id
+  const mode = useTela ? telaMode.value : 'auto'
+  const source = mode === 'tao' ? getVideoUrl(sb) : mode === 'control' ? controlClip.value : undefined
+  if (mode === 'tao' && !source) return toast.error('当前分镜还没有主视频')
+  if (mode === 'control' && !source) return toast.error('请先上传控制视频')
+  const plan = useTela ? appliedFrame.value : null
+  if (plan && mode !== plan.mode) return toast.info('请先取消本镜增强，或恢复方案使用的 H3 模式')
+  const opening = (sb.first_frame_image || sb.firstFrameImage || '').trim()
+  if (plan && plan.route !== 'refs' && !opening) return toast.error('请等待首帧生成完成')
+  const firstFrame = (plan && plan.route !== 'first') || ['tao', 'control', 'fast'].includes(mode) ? '' : opening
   const referenceImages = firstFrame ? [] : getShotReferenceImages(sb)
+  if (plan?.route === 'anchor') referenceImages.unshift(opening)
   // 有首帧剧照时走首帧生视频（FL2VA），否则回退多参考图模式（Ref2VA）
   const params = {
     storyboard_id: sb.id,
     drama_id: dramaId,
-    prompt: resolveVideoPromptRefs(sb),
+    prompt: plan?.videoPrompt || resolveVideoPromptRefs(sb),
+    ...(useTela ? { tela_mode: mode, tela_source: source, seed: telaSeed.value === '' ? undefined : telaSeed.value } : {}),
     duration: Number(sb.duration || 10),
     aspect_ratio: dramaAspectRatio.value,
     generate_audio: true,

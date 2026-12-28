@@ -3109,6 +3109,24 @@
 }
 
 /* Middle Col #1: Compact Side-by-Side Shot Description & Atmosphere */
+.h3-run {
+  flex-shrink: 0;
+  padding: 12px 14px;
+  border-color: #9384ff;
+  background: linear-gradient(110deg, #7161ff14, transparent), var(--bg-0);
+  font-size: 12px;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.h3-run-line, .h3-run-line strong {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.h3-run-line strong { font-size: 14px; margin-right: 6px; }
+.h3-run summary { cursor: pointer; }
+.h3-run details { max-height: 210px; overflow-y: auto; }
 .ws-desc-card {
   flex: 0 0 auto;
 }

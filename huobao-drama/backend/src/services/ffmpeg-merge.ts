@@ -26,6 +26,8 @@ export interface ClipStreamProbe {
   pixFmt: string
   hasAudio: boolean
   durationSec: number
+  fps?: string
+  copySignature?: string
 }
 
 export interface MergeOptions {
@@ -42,7 +44,7 @@ export function probeClipStream(filePath: string, fallbackDuration = 5): Promise
           width: 1280,
           height: 720,
           pixFmt: 'yuv420p',
-          hasAudio: true,
+          hasAudio: false,
           durationSec: Math.max(0.5, fallbackDuration),
         })
         return
@@ -50,6 +52,10 @@ export function probeClipStream(filePath: string, fallbackDuration = 5): Promise
       const streams = Array.isArray(metadata.streams) ? metadata.streams : []
       const vStream = streams.find(s => s.codec_type === 'video')
       const aStream = streams.find(s => s.codec_type === 'audio')
+      const canCopy = streams.length === 2 && streams[0] === vStream && vStream?.codec_name === 'h264'
+        && aStream?.codec_name === 'aac' && vStream.time_base && aStream.time_base
+        && vStream.avg_frame_rate === vStream.r_frame_rate && Number(vStream.duration) > 0
+        && Math.abs(Number(vStream.duration) - Number(aStream.duration)) < 0.05
       const rawDur = Number(metadata.format?.duration || vStream?.duration || fallbackDuration || 5)
       resolve({
         filePath,
@@ -57,6 +63,10 @@ export function probeClipStream(filePath: string, fallbackDuration = 5): Promise
         height: Number(vStream?.height) || 720,
         pixFmt: String(vStream?.pix_fmt || 'yuv420p'),
         hasAudio: Boolean(aStream),
+        fps: vStream?.avg_frame_rate,
+        copySignature: canCopy ? JSON.stringify([vStream.profile, vStream.level, vStream.time_base,
+          vStream.avg_frame_rate, vStream.sample_aspect_ratio, vStream.color_space, vStream.color_range,
+          aStream.profile, aStream.time_base, aStream.sample_rate, aStream.channels, aStream.channel_layout]) : undefined,
         durationSec: Number.isFinite(rawDur) && rawDur > 0 ? rawDur : Math.max(0.5, fallbackDuration),
       })
     })
@@ -191,44 +201,44 @@ async function doMerge(
     const probes = await Promise.all(
       clips.map(c => probeClipStream(toAbsPath(c.url), c.sb.duration || 5)),
     )
-    const useNormalized = needsNormalizedFilterGraph(probes, meta.burnSubtitles)
+    const canCopy = !needsNormalizedFilterGraph(probes, meta.burnSubtitles)
+      && probes[0]?.copySignature && probes.every(p => p.copySignature === probes[0].copySignature)
+    let copied = false
 
-    if (!useNormalized) {
+    if (canCopy) {
       // 快速通道：全片段同分辨率、同像素格式且均有音轨
       const listPath = path.join(tempDir, `${uuid()}.txt`)
       tempFilesToClean.push(listPath)
-      const listContent = clips.map(c => `file '${toAbsPath(c.url)}'`).join('\n')
+      const listContent = probes.map(p => `file '${p.filePath.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n')
       fs.writeFileSync(listPath, listContent, 'utf-8')
 
-      await new Promise<void>((resolve, reject) => {
+      copied = await new Promise<boolean>(resolve => {
         ffmpeg()
           .input(listPath)
           .inputOptions(['-f', 'concat', '-safe', '0'])
           .outputOptions([
             '-fflags', '+genpts',
-            '-c:v', 'libx264',
-            '-preset', 'medium',
-            '-crf', '23',
-            '-c:a', 'aac',
-            '-ar', '48000',
-            '-b:a', '192k',
+            '-c', 'copy',
             '-movflags', '+faststart',
           ])
           .output(outputPath)
-          .on('end', () => resolve())
-          .on('error', (err) => reject(err))
+          .on('end', () => resolve(true))
+          .on('error', () => resolve(false))
           .run()
       })
-    } else {
+    }
+    if (!copied) {
       // 归一化通道：统一缩放补黑边、统一帧率与像素格式、自动为无声片段补齐静音轨、可选烧录 ASS 字幕
-      const canvas = resolveTargetCanvas(meta.aspectRatio, meta.resolution, probes[0])
+      const canvas = probes.every(p => p.width === probes[0].width && p.height === probes[0].height)
+        ? probes[0] : resolveTargetCanvas(meta.aspectRatio, meta.resolution, probes[0])
+      const fps = probes.every(p => p.fps === '24/1') ? 24 : 30
       const filterParts: string[] = []
       const concatInputs: string[] = []
 
       probes.forEach((p, idx) => {
         filterParts.push(
           `[${idx}:v]scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=decrease,` +
-          `pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p[v${idx}]`,
+          `pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},format=yuv420p[v${idx}]`,
         )
         if (p.hasAudio) {
           filterParts.push(
@@ -275,7 +285,7 @@ async function doMerge(
             '-map', '[outa]',
             '-c:v', 'libx264',
             '-preset', 'medium',
-            '-crf', '23',
+            '-crf', '17',
             '-c:a', 'aac',
             '-ar', '48000',
             '-b:a', '192k',

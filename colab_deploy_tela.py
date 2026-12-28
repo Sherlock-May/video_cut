@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import subprocess
+import sys
+import urllib.error
 import time
 import urllib.request
 from pathlib import Path
@@ -19,7 +21,59 @@ def run(cmd, cwd=None, env=None):
     subprocess.run(cmd, shell=True, check=True, cwd=cwd, env=merged_env)
 
 
-# 1. 检测显卡型号，自动按硬件压榨到各自最高画质（G4 96GB 用 NVFP4 + Qwen3-VL INT8，L4 24GB 用 Ref2VA/FL2VA INT8 + Qwen3-VL INT4）
+def extend_webui(src, modes):
+    """只在固定版本 WebUI 上加入有限的 H3 参数，保持原有任务队列和显存释放流程。"""
+    def replace(name, anchor, replacement):
+        file = src / (name + ".ts")
+        text = file.read_text(encoding="utf8")
+        if text.count(anchor) != 1:
+            raise RuntimeError(f"WebUI 版本不匹配: {name} {anchor}")
+        file.write_text(text.replace(anchor, replacement), encoding="utf8")
+
+    replace("types", "export interface RenderRequest {", """export interface RenderRequest {
+  djMode?: string;
+  djControl?: string;""")
+    replace("scanner", "  models.defaults = {", "  Object.assign(models, { djModes: " + json.dumps(sorted(modes)) + " });\n  models.defaults = {")
+    replace("serve", "return request.mode !== 'H3-Image'", "return (!request.djMode || request.djMode === 'spectral') && request.mode !== 'H3-Image'")
+    # spectral 与 RelayVSR 作为常驻引擎的默认参数，避免每镜冷加载 DiT 与文本编码器（L4 实测冷加载约 80 秒）
+    replace("serve", "!request.upscaler && !request.swigluQuant", "(!request.upscaler || /relayvsr/i.test(request.upscaler.model)) && !request.swigluQuant")
+    replace("serve", "import { buildLoraArgs, normalizeQuant, validateVaeVideoDecQuant } from './tela-args.js';",
+            "import { buildLoraArgs, buildUpscalerArg, normalizeQuant, validateVaeVideoDecQuant } from './tela-args.js';")
+    replace("serve", "spark: request.spark ?? null, stepCache: request.stepCache ?? null,",
+            "spark: request.spark ?? null, stepCache: request.stepCache ?? null, spectral: request.djMode === 'spectral',\n    upscaler: request.upscaler ? buildUpscalerArg(request.upscaler) : null,")
+    replace("serve", "  return [...args, ...buildLoraArgs(request.loras)];", """  if (request.djMode === 'spectral') args.push('--spectral', 'speed');
+  if (request.upscaler) args.push('--upscaler', buildUpscalerArg(request.upscaler));
+  return [...args, ...buildLoraArgs(request.loras)];""")
+    # L4 冷加载 FastH3 可能超过两分钟。只放宽启动等待，保留取消和进程退出信号。
+    replace("serve", "managed.exited, AbortSignal.timeout(120_000)", "managed.exited, AbortSignal.timeout(600_000)")
+    replace("tela-args", "  request.loras = list", """
+  if (value.djMode !== undefined) {
+    request.djMode = choice(value.djMode, 'djMode', ['pi2', 'pi4', 'spectral', 'fp16', 'control', 'tao']);
+    if (request.djMode === 'control') request.djControl = visualPath(value.djControl, 'djControl', false);
+  }
+  request.loras = list""")
+    replace("tela-args", "  args.push(...buildLoraArgs(request.loras));", """
+  const h3 = '/content/tela-models/';
+  switch (request.djMode) {
+    case 'pi2': case 'pi4':
+      args.push('--shift', '12/3', '--dwd-adapter', h3 + 'loras/pi_h3_1_5_' + request.djMode.slice(-1) + 'step_dwd_adapter_int8_convrot.safetensors');
+      break;
+    case 'spectral': args.push('--spectral', 'speed'); break;
+    case 'fp16': args.push('--quant', 'vae-video-dec=fp16'); break;
+    case 'control':
+      args.push('--controlnet', h3 + 'model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors', '--control', request.djControl!);
+      break;
+    case 'tao': args.push('--latent-upscaler', h3 + 'latent_upscale_models/upsampler.safetensors:x2'); break;
+  }
+  args.push(...buildLoraArgs(request.loras));""")
+
+
+modules = set(filter(None, os.getenv("DJ_MODULES", "pi2,pi4,image").replace(" ", "").split(",")))
+unknown = modules - {"image", "pi2", "pi4", "fast", "control", "tao", "fp16", "relayvsr-x2", "seedvr2-7b"}
+if unknown:
+    raise ValueError(f"未知 DJ_MODULES: {sorted(unknown)}")
+
+# 1. 按硬件选择量化方案
 gpu_name = subprocess.check_output(
     "nvidia-smi --query-gpu=name --format=csv,noheader", shell=True, text=True
 ).strip()
@@ -44,17 +98,28 @@ if shutil.which("ffmpeg") is None:
 
 # 4. 安装 sfumato-ai/tela 官方 Linux 引擎
 if not Path("/root/.local/bin/tela").exists() and shutil.which("tela") is None:
-    run("curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | sh")
+    run("curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | TELA_VERSION=v0.5.26 sh")
 tela_bin = shutil.which("tela") or "/root/.local/bin/tela"
 assert Path(tela_bin).exists(), f"未找到 tela 二进制: {tela_bin}"
 run(f"{tela_bin} --version")
 
 # 5. 拉取并构建 Los-TELA-WebUI
 webui_dir = Path("/content/tela-webui")
+revision = "d7843e0c872c9f7b483855a75a5ef48d09a550c1"
 if not webui_dir.exists():
-    run(f"git clone --depth 1 https://github.com/los1749011771-arch/Los-TELA-WebUI.git {webui_dir}")
-if not (webui_dir / "server/dist/src/index.js").exists():
-    run("npm ci --ignore-scripts && npm run build", cwd=str(webui_dir / "server"))
+    remote = "https://github.com/los1749011771-arch/Los-TELA-WebUI.git"
+    run(f"git clone --no-checkout --filter=blob:none {remote} {webui_dir}")
+    run(f"git checkout --detach {revision}", cwd=webui_dir)
+if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=webui_dir, text=True).strip() != revision:
+    raise RuntimeError("WebUI 版本不匹配")
+src = webui_dir / "server/src"
+for name in ("types", "scanner", "serve", "tela-args"):
+    (src / f"{name}.ts").write_bytes(subprocess.check_output(["git", "show", f"HEAD:server/src/{name}.ts"], cwd=webui_dir))
+extend_webui(src, (modules - {"image"}) | {"spectral"})
+server = webui_dir / "server"
+if not (server / "node_modules/.bin/tsc").exists():
+    run("npm ci --ignore-scripts", cwd=server)
+run("npm run build", cwd=server)
 if not (webui_dir / "web/dist/index.html").exists():
     run("npm ci && npm run build", cwd=str(webui_dir / "web"))
 
@@ -69,6 +134,7 @@ downloads = [
     ),
     ("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors", models_dir / "diffusion_models" / "minimax_h3"),
     ("Comfy-Org/MiniMax-H3", "loras/pika_h3_flex_ref2va_v1_bf16.safetensors", models_dir / "loras" / "Pika_H3"),
+    ("Comfy-Org/MiniMax-H3", "loras/pika_h3_flex_fl2va_v1_bf16.safetensors", models_dir / "loras" / "Pika_H3"),
     (
         ("Comfy-Org/MiniMax-H3", "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors", models_dir / "text_encoders")
         if is_blackwell
@@ -84,10 +150,36 @@ downloads = [
     ),
     ("Comfy-Org/MiniMax-H3-Image", "vae/minimax_h3_image_vae_fp16.safetensors", models_dir / "vae" / "H3-IMAGE"),
 ]
+if "image" not in modules:
+    downloads = [item for item in downloads if item[2].name != "H3-IMAGE"]
+if is_blackwell and modules & {"control", "tao"}:
+    downloads.append(("Comfy-Org/MiniMax-H3", "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors", models_dir / "diffusion_models/minimax_h3"))
+for steps in (2, 4):
+    if f"pi{steps}" in modules:
+        downloads.append(("Lakonik/pi-H3", f"pi_h3_1_5_{steps}step_dwd_adapter_int8_convrot.safetensors", models_dir / "loras"))
+if "fast" in modules:
+    downloads.append(("FastVideo/FastH3-Omni-Comfy", "diffusion_models/fasth3_omniref_8step_pruned_int8_convrot.safetensors", models_dir / "diffusion_models/minimax_h3"))
+if "fp16" in modules:
+    downloads.append(("Comfy-Org/MiniMax-H3", "vae/minimax_h3_video_vae_fp16.safetensors", models_dir / "vae/minimax"))
+if "control" in modules:
+    downloads.append(("Comfy-Org/MiniMax-H3", "model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors", models_dir / "model_patches"))
+if "tao" in modules:
+    downloads.extend([
+        ("TaoLiveAIGC/TaoMate-RefVSR", "adapter.safetensors", models_dir / "loras/MiniMaxH3"),
+        ("TaoLiveAIGC/TaoMate-RefVSR", "upsampler.safetensors", models_dir / "latent_upscale_models"),
+    ])
+for key, repo, model, vae in [
+    ("relayvsr-x2", "RelayVSR", "relayvsr_x2_lightx2v_int8_convrot", "relayvsr_flash_vae_x2_fp32"),
+    ("seedvr2-7b", "SeedVR2", "seedvr2_7b_sharp_int8_convrot", "seedvr2_ema_vae_fp16"),
+]:
+    if key in modules:
+        for folder, name in [("diffusion_models", model), ("vae", vae)]:
+            downloads.append((f"Comfy-Org/{repo}", f"{folder}/{name}.safetensors", models_dir / folder))
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
 from huggingface_hub import hf_hub_download
 
-for repo_id, filename, target_dir in downloads:
+def download_model(item):
+    repo_id, filename, target_dir = item
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / Path(filename).name
     if not target_path.exists():
@@ -100,6 +192,10 @@ for repo_id, filename, target_dir in downloads:
             shutil.copy2(real_src, target_path)
     else:
         print(f"[跳过已存在] {target_path}")
+
+from concurrent.futures import ThreadPoolExecutor
+with ThreadPoolExecutor(max_workers=3) as pool:
+    list(pool.map(download_model, downloads))
 
 # 7. 写入 Tela WebUI 配置
 data_dir = webui_dir / "data"
@@ -131,6 +227,13 @@ if ".trycloudflare.com" not in index_src:
     )
 
 # 8. 后台启动 Tela WebUI (端口 3001)
+try:
+    with urllib.request.urlopen("http://127.0.0.1:3001/api/jobs", timeout=4) as response:
+        if any(job["status"] in ("running", "queued") for job in json.load(response)["jobs"]):
+            raise RuntimeError("仍有任务，暂不切换服务")
+except urllib.error.URLError as error:
+    if not isinstance(error.reason, ConnectionRefusedError):
+        raise
 run("pkill -f '[s]erver/dist/src/index.js' || true")
 log_out = open(data_dir / "webui.log", "w")
 env = os.environ.copy()
@@ -153,9 +256,12 @@ for _ in range(30):
     except Exception:
         time.sleep(1)
 else:
-    raise RuntimeError("Tela WebUI 启动超时，请查看 /content/tela-webui/data/webui.log")
+    raise RuntimeError(f"Tela WebUI 启动超时，请查看 {data_dir}/webui.log")
 
 # 9. 启动 Cloudflare Tunnel 生成公网访问链接
+if os.getenv("DJ_PUBLIC_TUNNEL", "0") != "1":
+    print("已启用本地 SSH 转发模式，不新建公网链接。")
+    sys.exit(0)
 if not Path("/usr/local/bin/cloudflared").exists():
     run("curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared")
 run("pkill -f '[c]loudflared tunnel' || true")

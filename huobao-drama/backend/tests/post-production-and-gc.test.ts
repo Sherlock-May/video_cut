@@ -203,6 +203,34 @@ test('createZipArchiveBuffer produces valid EOCD footer', () => {
   assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054b50)
 })
 
+test('H3 同规格片段保留视频流和 24fps', { skip: !process.env.H3_TEST_VIDEO_DIR }, async () => {
+  const { mergeEpisodeVideos, probeClipStream } = await import('../src/services/ffmpeg-merge.ts')
+  const ts = new Date().toISOString()
+  const drama = db.insert(schema.dramas).values({ title: 'H3', createdAt: ts, updatedAt: ts }).returning().get()
+  const ep = db.insert(schema.episodes).values({ dramaId: drama.id, episodeNumber: 1, title: 'H3', createdAt: ts, updatedAt: ts }).returning().get()
+  let bytes = 0
+  for (const id of [26, 31]) {
+    const videoUrl = path.resolve(process.env.H3_TEST_VIDEO_DIR!, 'task-' + id + '.mp4')
+    bytes += (await fs.stat(videoUrl)).size
+    db.insert(schema.storyboards).values({ episodeId: ep.id, storyboardNumber: id, videoUrl, createdAt: ts, updatedAt: ts }).run()
+  }
+  const id = await mergeEpisodeVideos(ep.id, drama.id)
+  for (let i = 0; i < 200; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const row = db.select().from(schema.videoMerges).where(eq(schema.videoMerges.id, id)).get()!
+    if (row.status === 'processing') continue
+    assert.equal(row.status, 'completed', row.errorMsg || '')
+    const file = path.join(root, row.mergedUrl!)
+    const result = await probeClipStream(file)
+    assert.equal(result.fps, '24/1')
+    assert.ok(result.hasAudio && Math.abs(result.durationSec - 24.5) < 0.1)
+    assert.ok(Math.abs((await fs.stat(file)).size / bytes - 1) < 0.01)
+    return
+  }
+  assert.fail('拼接超时')
+})
+
 test.after(async () => {
+  db.$client.close()
   await fs.rm(root, { recursive: true, force: true })
 })

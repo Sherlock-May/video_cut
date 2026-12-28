@@ -115,6 +115,11 @@ export interface VideoGenerationRecord {
   watermark?: number | boolean | null
   /** Tela 专用：自动优选的底模与 LoRA 列表 */
   telaCheckpoint?: string | null
+  telaMode?: string
+  telaSource?: string
+  telaVideoVae?: string
+  /** Tela 专用：生成后在同一任务内做 2 倍像素超分（如 relayvsr-x2） */
+  telaUpscaler?: string
   telaLoras?: Array<{ absPath: string; strength?: number }> | null
   // ... 其他字段
 }

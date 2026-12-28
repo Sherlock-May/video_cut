@@ -197,7 +197,16 @@ export async function upsertCharacterStylingCards(
     const existingCards = await db.select().from(schema.characterStylings)
       .where(and(eq(schema.characterStylings.characterId, characterId), isNull(schema.characterStylings.deletedAt)))
     const normCardName = normalizeName(cardName)
-    const matched = existingCards.find(c => c.name === cardName || (normCardName && normalizeName(c.name) === normCardName))
+    // 除精确/归一化同名外，名称互为包含且长度差 ≤ 4 字（如「1998白衬衫」与「1998白衬衫西裤」）视为同一造型复用，防跨集重复建卡
+    const matched = existingCards.find(c => {
+      if (c.name === cardName) return true
+      const normExisting = normalizeName(c.name)
+      if (!normCardName || !normExisting) return false
+      if (normExisting === normCardName) return true
+      const shorter = Math.min(normExisting.length, normCardName.length)
+      const diff = Math.abs(normExisting.length - normCardName.length)
+      return shorter >= 3 && diff <= 4 && (normExisting.includes(normCardName) || normCardName.includes(normExisting))
+    })
 
     if (matched) {
       if (cardStyling !== (matched.styling || '') && !matched.imageUrl) {
@@ -351,12 +360,15 @@ const saveDedupScenes = createTool({
         || (normLocation ? scenesInProject.find(s => normalizeLocation(s.location) === normLocation && s.time === (scene.time || '')) : undefined)
 
       if (existing) {
-        // 已存在完全匹配的场景：关联并补齐描述/光影
-        await db.update(schema.scenes).set({
-          prompt: scene.prompt || scene.description || existing.prompt,
-          lighting: scene.lighting || existing.lighting,
-          updatedAt: ts,
-        }).where(eq(schema.scenes.id, existing.id))
+        // 已生成场景图的资产锁定原有描述与光影，防止后续集重提改写跨集一致性；未生图时允许补齐
+        const lockPrimary = Boolean(existing.imageUrl?.trim())
+        if (!lockPrimary) {
+          await db.update(schema.scenes).set({
+            prompt: scene.prompt || scene.description || existing.prompt,
+            lighting: scene.lighting || existing.lighting,
+            updatedAt: ts,
+          }).where(eq(schema.scenes.id, existing.id))
+        }
         await linkSceneToEpisode(episodeId, existing.id)
         results.reused++
       } else {
@@ -456,13 +468,16 @@ const saveDedupProps = createTool({
       if (existing) {
         // 归一化命中：括号定位/别名等近名视作同一道具复用
         if (matchedViaNorm) logTaskProgress('ExtractTool', 'save-props-reuse', { episodeId, dramaId, extracted: prop.name, reused: existing.name })
-        // 已存在：合并信息，保留 ID；物品外貌变更后旧的最终提示词失效
-        await db.update(schema.props).set({
-          type: prop.type || existing.type,
-          description: prop.description || existing.description,
-          finalPrompt: prop.description ? null : existing.finalPrompt,
-          updatedAt: ts,
-        }).where(eq(schema.props.id, existing.id))
+        // 已生成道具图的资产锁定外观与最终提示词，防止后续集覆盖导致跨集道具漂移
+        const lockPrimary = Boolean(existing.imageUrl?.trim())
+        if (!lockPrimary) {
+          await db.update(schema.props).set({
+            type: prop.type || existing.type,
+            description: prop.description || existing.description,
+            finalPrompt: prop.description ? null : existing.finalPrompt,
+            updatedAt: ts,
+          }).where(eq(schema.props.id, existing.id))
+        }
         await linkPropToEpisode(episodeId, existing.id)
         results.merged++
       } else {

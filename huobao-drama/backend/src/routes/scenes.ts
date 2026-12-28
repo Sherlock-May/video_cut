@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { and, eq } from 'drizzle-orm'
+import { and, asc, eq, isNull } from 'drizzle-orm'
 import { db, getInsertId, schema } from '../db/index.js'
 import { success, created, badRequest, now } from '../utils/response.js'
 import { generateImage } from '../services/generation.js'
@@ -75,8 +75,15 @@ app.post('/:id/generate-image', async (c) => {
 
   const stylePrompt = await getDramaStylePrompt(scene.dramaId)
   const finalPrompt = await ensureSceneFinalPrompt(scene, ep.id, false, { model: body.text_model, configId: body.text_config_id ?? undefined })
+  // 同地点不同时段自动以本剧最早已出图主场景为参考底图，锁定建筑、招牌与空间布局，仅改光影时段
+  const normLoc = (scene.location || '').replace(/[\s　]+/g, '').toLowerCase()
+  const siblings = normLoc ? await db.select().from(schema.scenes)
+    .where(and(eq(schema.scenes.dramaId, scene.dramaId), isNull(schema.scenes.deletedAt)))
+    .orderBy(asc(schema.scenes.id)) : []
+  const anchorScene = siblings.find(s => s.id !== scene.id && Boolean(s.imageUrl?.trim())
+    && (s.location || '').replace(/[\s　]+/g, '').toLowerCase() === normLoc)
   // 回退拼接也要守住无人物约束：场景描述(prompt)可能含人物活动，直接拼会让人混进图里
-  const prompt = finalPrompt || [
+  const rawPrompt = finalPrompt || [
     stylePrompt || '',
     scene.location,
     scene.time || '',
@@ -84,12 +91,22 @@ app.post('/:id/generate-image', async (c) => {
     scene.lighting || '电影感光影',
     '画面中没有任何人物，空场景，只有场景本身',
   ].filter(Boolean).join(', ')
+  const prompt = anchorScene
+    ? `严格以参考图为同一物理空间与固定机位，完整保留建筑外观、店铺招牌文字、家具陈设与空间布局完全一致，仅根据当前时段（${scene.time || '新时段'}）与光影要求重新渲染光线和氛围，画面中没有任何人物。\n${rawPrompt}`
+    : rawPrompt
   try {
-    logTaskStart('SceneImage', 'generate', { sceneId: id, episodeId: ep.id, dramaId: scene.dramaId, location: scene.location })
+    logTaskStart('SceneImage', 'generate', { sceneId: id, episodeId: ep.id, dramaId: scene.dramaId, location: scene.location, anchorSceneId: anchorScene?.id })
     await db.update(schema.scenes).set({ status: 'processing', updatedAt: now() }).where(eq(schema.scenes.id, id))
-    const genId = await generateImage({ sceneId: id, dramaId: scene.dramaId, prompt, model: body.model, configId: body.config_id ?? ep.imageConfigId ?? undefined })
-    logTaskSuccess('SceneImage', 'generate', { sceneId: id, generationId: genId })
-    return success(c, { image_generation_id: genId })
+    const genId = await generateImage({
+      sceneId: id,
+      dramaId: scene.dramaId,
+      prompt,
+      referenceImages: anchorScene?.imageUrl ? [anchorScene.imageUrl] : undefined,
+      model: body.model,
+      configId: body.config_id ?? ep.imageConfigId ?? undefined,
+    })
+    logTaskSuccess('SceneImage', 'generate', { sceneId: id, generationId: genId, anchoredToSceneId: anchorScene?.id })
+    return success(c, { image_generation_id: genId, anchored_to_scene_id: anchorScene?.id ?? null })
   } catch (err: any) {
     logTaskError('SceneImage', 'generate', { sceneId: id, error: err.message })
     await db.update(schema.scenes).set({ status: 'failed', updatedAt: now() }).where(eq(schema.scenes.id, id))

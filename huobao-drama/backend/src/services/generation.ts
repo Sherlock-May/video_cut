@@ -15,7 +15,7 @@ import { now } from '../utils/response.js'
 import { downloadFile, fetchImageAsCompressedDataUrl, generateImageThumb, readImageAsCompressedDataUrl, readImageAsDataUrl, saveBase64Image } from '../utils/storage.js'
 import { extractVideoPoster } from '../utils/video-poster.js'
 import { getImageAdapter, getVideoAdapter } from './adapters/registry.js'
-import { resolveTelaPreferredAssets, uploadMediaToTela } from './adapters/tela-video.js'
+import { resolveTelaPreferredAssets, uploadMediaToTela, uploadTelaFile, validateTelaOptions } from './adapters/tela-video.js'
 import type { AIConfig } from './adapters/types.js'
 import { calculateFiremuxImageCost, calculateFiremuxVideoCost, isFiremuxBaseUrl, type FiremuxCostResult } from './firemux-pricing.js'
 import { signPublicStaticUrl } from '../middleware/auth.js'
@@ -102,6 +102,9 @@ interface GenerateVideoParams {
   aspectRatio?: string
   resolution?: string
   seed?: number
+  telaMode?: string
+  telaSource?: string
+  telaUpscaler?: string
   promptExtend?: boolean
   watermark?: boolean
   configId?: number
@@ -188,6 +191,9 @@ export async function generateVideo(params: GenerateVideoParams): Promise<number
       // 统一存为项目内部格式，各适配器再转换为官方大小写与枚举。
       resolution: normalizeStoredVideoResolution(params.resolution),
       seed: params.seed,
+      telaMode: config.provider === 'tela' ? params.telaMode : undefined,
+      telaSource: config.provider === 'tela' ? params.telaSource : undefined,
+      telaUpscaler: config.provider === 'tela' ? params.telaUpscaler : undefined,
       promptExtend: params.promptExtend,
       watermark: params.watermark,
     })
@@ -316,6 +322,9 @@ async function processTask(id: number, config: AIConfig) {
     if (type === 'image') {
       const adapter = getImageAdapter(config.provider)
       const resolvedReferenceImages = await normalizeReferenceImages(params.referenceImages)
+      if (params.frameType === 'first_frame' && resolvedReferenceImages.length !== (params.referenceImages?.length ?? 0)) {
+        throw new Error('首帧参考图缺失或重复，已停止生成以避免图片编号错位')
+      }
       ;({ url, method, headers, body } = adapter.buildGenerateRequest(config, {
         id: record.id,
         model: record.model,
@@ -330,15 +339,28 @@ async function processTask(id: number, config: AIConfig) {
       let resolvedFirstFrameUrl = await normalizeVideoReferenceUrl(params.firstFrameUrl)
       let resolvedLastFrameUrl = await normalizeVideoReferenceUrl(params.lastFrameUrl)
       let resolvedReferenceImageUrls = await normalizeVideoReferenceUrls(params.referenceImageUrls)
-      let telaAssets: { checkpoint?: string; loras?: Array<{ absPath: string; strength: number }> } = {}
+      let telaAssets: Awaited<ReturnType<typeof resolveTelaPreferredAssets>> = {}
+      let telaSource: string | undefined
       if (config.provider.toLowerCase() === 'tela') {
+        const first = Boolean(resolvedFirstFrameUrl || resolvedImageUrl)
+        if (!first && resolvedReferenceImageUrls.length !== (params.referenceImageUrls?.length ?? 0)) {
+          throw new Error('视频参考图缺失或重复，已停止生成以避免图片编号错位')
+        }
+        if ((params.firstFrameUrl || params.imageUrl) && !first) throw new Error('首帧文件读取失败')
+        const error = validateTelaOptions(params.telaMode ?? 'auto', params.telaSource, first, resolvedReferenceImageUrls.length, !!resolvedLastFrameUrl)
+        if (error) throw new Error(error)
+        telaAssets = await resolveTelaPreferredAssets(config.baseUrl, first, params.telaMode)
+        if (params.telaSource) {
+          const file = getAbsolutePath(params.telaSource.replace(/^\//, ''))
+          telaSource = await uploadTelaFile(config.baseUrl, await fs.openAsBlob(file, { type: 'video/mp4' }), 'source.mp4')
+        }
+        if (first) resolvedReferenceImageUrls = []
         resolvedImageUrl = await uploadMediaToTela(config.baseUrl, resolvedImageUrl)
         resolvedFirstFrameUrl = await uploadMediaToTela(config.baseUrl, resolvedFirstFrameUrl)
         resolvedLastFrameUrl = await uploadMediaToTela(config.baseUrl, resolvedLastFrameUrl)
         resolvedReferenceImageUrls = (
           await Promise.all(resolvedReferenceImageUrls.map(u => uploadMediaToTela(config.baseUrl, u)))
         ).filter((u): u is string => Boolean(u))
-        telaAssets = await resolveTelaPreferredAssets(config.baseUrl, Boolean(resolvedFirstFrameUrl || resolvedImageUrl))
       }
       // 视频使用公网地址或云存储临时中转；短音色按厂商能力使用 data URL 或公网/中转地址。
       const resolvedReferenceVideoUrls = await resolvePublicMediaUrls(params.referenceVideoUrls, 'video')
@@ -365,6 +387,10 @@ async function processTask(id: number, config: AIConfig) {
         promptExtend: params.promptExtend,
         watermark: params.watermark,
         telaCheckpoint: telaAssets.checkpoint,
+        telaMode: params.telaMode,
+        telaSource,
+        telaVideoVae: telaAssets.videoVae,
+        telaUpscaler: params.telaUpscaler,
         telaLoras: telaAssets.loras,
       }))
     }

@@ -86,8 +86,12 @@ export async function uploadMediaToTela(baseUrl: string, source: string | null |
     return raw
   }
 
+  return uploadTelaFile(baseUrl, new Blob([new Uint8Array(buffer)], { type: mime }), `ref.${ext}`)
+}
+
+export async function uploadTelaFile(baseUrl: string, file: Blob, name: string) {
   const form = new FormData()
-  form.append('file', new Blob([new Uint8Array(buffer)], { type: mime }), `ref.${ext}`)
+  form.append('file', file, name)
   const resp = await fetch(`${stripTrailingSlash(baseUrl)}/api/uploads`, {
     method: 'POST',
     body: form,
@@ -101,39 +105,67 @@ export async function uploadMediaToTela(baseUrl: string, source: string | null |
   return data.absPath
 }
 
-/** 自动优选 Tela 可用底模（NVFP4 > INT8 pruned）与 Pika Flex Ref2VA LoRA */
+export const telaModes = ['auto', 'pi2', 'pi4', 'spectral', 'fast', 'control', 'tao', 'fp16', 'relayvsr-x2', 'seedvr2-7b']
+
+export function validateTelaOptions(mode: string, source: unknown, first: boolean, refs: number, last: boolean) {
+  if (!telaModes.includes(mode)) return '未知的 Tela 模式'
+  if (mode === 'control' || mode === 'tao') {
+    if (typeof source !== 'string' || !/^\/?static\/(uploads|videos)\/[\w.-]+\.mp4$/i.test(source)) return '需要本地 MP4 素材'
+  } else if (source != null) return '当前模式不支持控制视频'
+  if ((mode === 'pi2' || mode === 'pi4') && (last || (!first && refs))) return 'π-H3 仅支持文生视频或单首帧，请先设置首帧或切换模式'
+  if (['fast', 'control', 'tao'].includes(mode) && (first || last || !refs)) return '该模式需要参考图，不能使用首尾帧'
+}
+
 export async function resolveTelaPreferredAssets(
   baseUrl: string,
   hasFirstFrame: boolean,
-): Promise<{ checkpoint?: string; loras?: Array<{ absPath: string; strength: number }> }> {
+  mode = 'auto',
+): Promise<{ checkpoint?: string; videoVae?: string; loras?: Array<{ absPath: string; strength: number }> }> {
   try {
     const resp = await fetch(`${stripTrailingSlash(baseUrl)}/api/models`, { signal: AbortSignal.timeout(5_000) })
-    if (!resp.ok) return {}
+    if (!resp.ok) throw new Error('Tela 模型列表读取失败')
     const models = (await resp.json()) as {
+      djModes?: string[]
+      videoVaes?: Array<{ absPath: string }>
       checkpoints?: Array<{ absPath: string }>
       loras?: Array<{ absPath: string }>
     }
     const checkpoints = models.checkpoints || []
-    const preferredCkpt = hasFirstFrame
+    if (mode !== 'auto' && !models.djModes?.includes(mode)) {
+      throw new Error('Tela 尚未部署 ' + mode + '，请检查 DJ_MODULES 或切换到默认模式')
+    }
+    const pi = mode === 'pi2' || mode === 'pi4'
+    const preferredCkpt = mode === 'fast' ? checkpoints.find(c => /fasth3_omniref_8step/i.test(c.absPath))
+      : mode === 'tao' || mode === 'control' ? checkpoints.find(c => /ref2va_pruned_int8/i.test(c.absPath))
+      : pi ? checkpoints.find(c => /fl2va_pruned_int8/i.test(c.absPath))
+      : hasFirstFrame
       ? (
         checkpoints.find(c => /fl2va.*int8/i.test(c.absPath))
-        || checkpoints.find(c => /nvfp4/i.test(c.absPath))
-        || checkpoints.find(c => /ref2va_pruned_int8/i.test(c.absPath))
       )
       : (
-        checkpoints.find(c => /nvfp4/i.test(c.absPath))
+        checkpoints.find(c => /ref2va.*nvfp4/i.test(c.absPath))
         || checkpoints.find(c => /ref2va_pruned_int8/i.test(c.absPath))
         || checkpoints.find(c => /ref2va.*int8/i.test(c.absPath))
       )
     const loras = models.loras || []
+    const videoVae = mode === 'fp16' ? models.videoVaes?.find(v => /video_vae_fp16/i.test(v.absPath))?.absPath : undefined
+    if (!preferredCkpt || (mode === 'fp16' && !videoVae)) throw new Error('缺少对应的 Tela 模型或 VAE')
+    if (pi || mode === 'fast') return { checkpoint: preferredCkpt.absPath }
+    if (mode === 'tao') {
+      const adapter = loras.find(l => l.absPath.endsWith('/adapter.safetensors'))
+      if (!adapter) throw new Error('缺少 TaoMate adapter')
+      return { checkpoint: preferredCkpt.absPath, loras: [{ absPath: adapter.absPath, strength: 1 }] }
+    }
     const pikaLora = !hasFirstFrame
       ? loras.find(l => /pika_h3_flex_ref2va/i.test(l.absPath))
       : loras.find(l => /pika_h3_flex_fl2va/i.test(l.absPath))
     return {
       checkpoint: preferredCkpt?.absPath,
+      videoVae,
       loras: pikaLora ? [{ absPath: pikaLora.absPath, strength: 0.9 }] : undefined,
     }
-  } catch {
+  } catch (error) {
+    if (mode !== 'auto') throw error
     return {}
   }
 }
@@ -153,7 +185,7 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
 
     const body: Record<string, any> = {
       mode: firstFrame ? 'FL2VA' : refImages.length ? 'Ref2VA' : 'T2VA',
-      prompt,
+      prompt: firstFrame ? prompt.replace(/@图片\d+/g, '') : prompt,
       width,
       height,
       frames,
@@ -163,7 +195,19 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
       vaeVideoDecQuant: 'auto',
     }
 
-    if (record.generateAudio !== false && record.generateAudio !== 0) {
+    const mode = record.telaMode || 'auto'
+    if (!telaModes.includes(mode)) throw new Error('未知的 Tela 模式')
+    if (mode === 'pi2' || mode === 'pi4') {
+      Object.assign(body, { sampler: 'piflow', steps: mode === 'pi2' ? 2 : 4, cfg: 1 })
+    }
+    if (mode === 'fast') Object.assign(body, { sampler: 'euler', steps: 8, cfg: 1 })
+    if (mode === 'relayvsr-x2' || mode === 'seedvr2-7b') body.upscaler = { model: mode, scale: 2 }
+    else if (mode !== 'auto' && mode !== 'fast') body.djMode = mode
+    if (record.telaUpscaler && !body.upscaler && mode !== 'tao') body.upscaler = { model: record.telaUpscaler, scale: 2 }
+    if (mode === 'tao') body.canvas = record.telaSource
+    if (mode === 'control') body.djControl = record.telaSource
+    if (record.telaVideoVae) body.videoVae = record.telaVideoVae
+    if (mode !== 'tao' && record.generateAudio !== false && record.generateAudio !== 0) {
       body.audio = 'generate'
     }
     if (record.seed != null && Number.isFinite(Number(record.seed))) {

@@ -3,6 +3,7 @@ import { and, desc, eq, type SQL } from 'drizzle-orm'
 import { db, schema } from '../db/index.js'
 import { success, created, badRequest } from '../utils/response.js'
 import { generateImage, generateVideo, recoverVideoTask } from '../services/generation.js'
+import { validateTelaOptions } from '../services/adapters/tela-video.js'
 import { safeTaskError } from '../services/video-download.js'
 import { getActiveConfig, getConfigById } from '../services/ai.js'
 import { getDramaStylePrompt } from '../services/style-preset.js'
@@ -75,6 +76,11 @@ function normalizeVideoRequest(body: any) {
 }
 
 function validateVideoRequest(body: any, provider?: string): string | null {
+  if (provider === 'tela') {
+    const error = validateTelaOptions(body.tela_mode ?? 'auto', body.tela_source, !!(body.first_frame_url || body.image_url), body.reference_image_urls?.length, !!body.last_frame_url)
+    if (error) return error
+    if (body.seed != null && (!Number.isSafeInteger(body.seed) || body.seed < -1 || body.seed > 2147483647)) return '种子超出范围'
+  }
   for (const key of ['reference_image_urls', 'reference_video_urls', 'reference_audio_urls']) {
     if (body[key] !== undefined && !Array.isArray(body[key])) return `${key} 必须为数组`
     if (Array.isArray(body[key]) && body[key].some((url: any) => typeof url !== 'string' || !url.trim())) {
@@ -245,6 +251,8 @@ app.post('/', async (c) => {
         aspectRatio: videoBody!.aspect_ratio,
         resolution: episodeResolution || videoBody!.resolution,
         seed: videoBody!.seed,
+        telaMode: videoBody!.tela_mode,
+        telaSource: videoBody!.tela_source,
         promptExtend: videoBody!.prompt_extend,
         watermark: videoBody!.watermark,
         configId,
