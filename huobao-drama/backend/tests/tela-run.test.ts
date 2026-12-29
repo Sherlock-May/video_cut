@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Agent } from '@mastra/core/agent'
 import { eq } from 'drizzle-orm'
-import { compileFramePlan, frameChoices, parseFramePlan } from '../src/services/tela-recommend.js'
+import { compileFramePlan, frameChoices, hasOffFrameCharacterCut, parseFramePlan } from '../src/services/tela-recommend.js'
 
 const shot = { scene: '办公室', characters: '林辰', prompt: '起身', description: '', duration: 3 }
 test('融合图占第一个位置，默认走 FL2VA 硬锁首帧并透传轴线站位，显式 useRefs 才走 Ref2VA 锚定', () => {
@@ -37,6 +37,13 @@ test('融合图占第一个位置，默认走 FL2VA 硬锁首帧并透传轴线�
   assert.ok(!preview.videoPrompt.includes('@图片'))
   assert.ok(!frameChoices({ ...ctx, refs: 9 }, []).fusion)
   assert.throws(() => compileFramePlan(planAnchor, ctx, ['scene'], [], 'prev', '@图片2'))
+  // 安全门：老式多子镜头若后半段切到首帧未出现的人物，即使 useRefs=false 也强制 Ref2VA 附带全员原图防换脸换装
+  const offFramePrompt = '0-4秒：特写，@图片2林辰淡淡一笑。\n4-7秒：中景，@图片3沈万山端茶杯，@图片4沈清雪愣住。'
+  assert.equal(hasOffFrameCharacterCut(offFramePrompt, '林辰、沈清雪、沈万山'), true)
+  assert.equal(hasOffFrameCharacterCut('0-3秒：林辰与沈清雪对话。\n3-6秒：林辰点头，沈清雪微笑。', '林辰、沈清雪'), false)
+  const guarded = compileFramePlan(planFl2va, { ...ctx, current: { ...shot, characters: '林辰、沈清雪、沈万山', prompt: offFramePrompt } },
+    ['scene', 'linchen', 'shenwanshan', 'shenqingxue'], ['办公室', '林辰', '沈万山', '沈清雪'], 'prev', '林辰特写')
+  assert.equal(guarded.route, 'anchor')
 })
 test('480P 限制两步模式，切镜和第一镜不能借用不存在的尾帧', () => {
   const context = { previous: null, current: shot, next: null, first: false, refs: 2, tail: true, quality: '480p' as const }

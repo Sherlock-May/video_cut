@@ -170,6 +170,31 @@ export async function resolveTelaPreferredAssets(
   }
 }
 
+/**
+ * 净化发往 MiniMax-H3 (Tela) 的视频提示词：
+ * 1. 去掉 Korean/Japanese 等外语国别词，避免无台词镜头飙韩语/日语；
+ * 2. 清洗中文拟声词（如「音效：滴滴滴——！」），避免人声念出音效；
+ * 3. 规范内心独白为闭口画外音；
+ * 4. 前置禁字幕铭牌与禁随机 BGM 硬约束（不改动提示词末尾，保持已有后缀结构）。
+ */
+export function sanitizeTelaVideoPrompt(raw: string, withAudio: boolean): string {
+  let text = raw
+    .replace(/\bKorean\s+webtoon\s+manhwa\b/gi, 'webtoon comic illustration')
+    .replace(/\b(?:Korean|Japanese)\b\s*/gi, '')
+    .replace(/音效[：:]\s*[「“"]?(?:滴+|嘟+)[—\-！!…]*[」”"]?/g, '电子设备发出急促蜂鸣提示音')
+    .replace(/音效[：:]\s*[「“"]?叮铃铃+[—\-！!…]*[」”"]?/g, '老式电话发出清脆金属铃声')
+    .replace(/([^\s，。！？；：@#]+)\s*[（(]内心独白[）)]\s*[：:]/g, '$1闭口不张嘴，画外内心独白低声说道：')
+    .trim()
+  const guards: string[] = []
+  if (!/严禁.*字幕|no subtitles/i.test(text)) {
+    guards.push('画面严禁生成任何字幕条、文字框、桌牌文字或水印。')
+  }
+  if (withAudio && !/no background music|禁止.*背景音乐/i.test(text)) {
+    guards.push('音频仅保留清晰中文普通话人声对白与自然环境音效，严禁外语，禁止添加任何背景音乐（no background music, no BGM）。')
+  }
+  return guards.length ? `${guards.join('')}\n${text}` : text
+}
+
 export class TelaVideoAdapter implements VideoProviderAdapter {
   provider = 'tela'
 
@@ -182,10 +207,14 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
     const refImages = parseUrlArray(record.referenceImageUrls)
     const [width, height] = resolveTelaSize(record.aspectRatio, record.resolution)
     const frames = alignTelaFrames(record.duration)
+    const mode = record.telaMode || 'auto'
+    if (!telaModes.includes(mode)) throw new Error('未知的 Tela 模式')
+    const withAudio = mode !== 'tao' && record.generateAudio !== false && record.generateAudio !== 0
+    const cleanPrompt = sanitizeTelaVideoPrompt(firstFrame ? prompt.replace(/@图片\d+/g, '') : prompt, withAudio)
 
     const body: Record<string, any> = {
       mode: firstFrame ? 'FL2VA' : refImages.length ? 'Ref2VA' : 'T2VA',
-      prompt: firstFrame ? prompt.replace(/@图片\d+/g, '') : prompt,
+      prompt: cleanPrompt,
       width,
       height,
       frames,
@@ -194,9 +223,6 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
       crf: 15,
       vaeVideoDecQuant: 'auto',
     }
-
-    const mode = record.telaMode || 'auto'
-    if (!telaModes.includes(mode)) throw new Error('未知的 Tela 模式')
     if (mode === 'pi2' || mode === 'pi4') {
       Object.assign(body, { sampler: 'piflow', steps: mode === 'pi2' ? 2 : 4, cfg: 1 })
     }
@@ -207,7 +233,7 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
     if (mode === 'tao') body.canvas = record.telaSource
     if (mode === 'control') body.djControl = record.telaSource
     if (record.telaVideoVae) body.videoVae = record.telaVideoVae
-    if (mode !== 'tao' && record.generateAudio !== false && record.generateAudio !== 0) {
+    if (withAudio) {
       body.audio = 'generate'
     }
     if (record.seed != null && Number.isFinite(Number(record.seed))) {

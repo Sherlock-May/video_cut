@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { TelaVideoAdapter, alignTelaFrames, resolveTelaSize, resolveTelaPreferredAssets, validateTelaOptions } from '../src/services/adapters/tela-video.js'
+import { TelaVideoAdapter, alignTelaFrames, resolveTelaSize, resolveTelaPreferredAssets, sanitizeTelaVideoPrompt, validateTelaOptions } from '../src/services/adapters/tela-video.js'
 
 const cfg = {
   provider: 'tela',
@@ -34,7 +34,8 @@ test('特殊模式只传对应的生成参数，保留种子 0', () => {
   }).body
   for (const steps of [2, 4]) {
     const pi = build('pi' + steps, { firstFrameUrl: '/first.png' })
-    assert.deepEqual([pi.sampler, pi.steps, pi.cfg, pi.seed, pi.prompt], ['piflow', steps, 1, 0, '主角走近'])
+    assert.deepEqual([pi.sampler, pi.steps, pi.cfg, pi.seed], ['piflow', steps, 1, 0])
+    assert.ok(!pi.prompt.includes('@图片2') && pi.prompt.endsWith('主角走近'))
   }
   const refs = { referenceImageUrls: '["/a.png"]', telaSource: '/clip.mp4' }
   assert.equal(build('control', refs).djControl, '/clip.mp4')
@@ -121,4 +122,16 @@ test('480P+超分档：生成 480P 并在同一任务追加 RelayVSR 二倍超�
     telaMode: 'tao', telaSource: '/content/src.mp4', telaUpscaler: 'relayvsr-x2',
   })
   assert.equal(tao.body.upscaler, undefined)
+})
+
+test('sanitizeTelaVideoPrompt 清除外语国别词、拟声词，规范内心独白并追加禁字幕与禁BGM约束', () => {
+  const raw = 'Korean webtoon manhwa style，0-3秒：林辰（内心独白）：「不妙」音效：滴滴滴——！'
+  const out = sanitizeTelaVideoPrompt(raw, true)
+  assert.ok(!/\bKorean\b/i.test(out))
+  assert.ok(out.includes('webtoon comic illustration'))
+  assert.ok(out.includes('林辰闭口不张嘴，画外内心独白低声说道：「不妙」'))
+  assert.ok(out.includes('电子设备发出急促蜂鸣提示音') && !out.includes('滴滴滴'))
+  assert.ok(out.includes('严禁生成任何字幕条') && out.includes('no background music'))
+  const silent = sanitizeTelaVideoPrompt('纯画面测试', false)
+  assert.ok(silent.includes('严禁生成任何字幕条') && !silent.includes('no background music'))
 })

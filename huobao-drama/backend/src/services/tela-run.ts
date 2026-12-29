@@ -226,17 +226,27 @@ export async function startRun(input: RunInput) {
   // sr：按 720P 规划首帧与模式，实际以 480P 生成后在同一任务内 RelayVSR 二倍超分
   const planQuality = input.quality === 'sr' ? '720p' : input.quality
   const sr = input.quality === 'sr'
-  // 同场空间站位追踪：同一场景连续分镜共享左右站位备忘与全景基准帧，切场时重置
-  let sceneState: { key: string; blocking?: string; anchorImage?: string } = { key: '' }
+  // 同场空间站位追踪：同一场景连续分镜共享全员名单、左右站位备忘与全景基准帧，切场时重置
+  let sceneState: { key: string; cast: string; blocking?: string; anchorImage?: string } = { key: '', cast: '' }
   const sceneKeyOf = (row: typeof rows[number] | null | undefined, idx: number) =>
     row?.sceneId != null ? `id:${row.sceneId}` : `name:${(input.shots[idx]?.scene || '').trim()}`
+  const collectSceneCast = (startIdx: number, key: string) => {
+    const names = new Set<string>()
+    for (let j = startIdx; j < rows.length; j++) {
+      if (sceneKeyOf(rows[j], j) !== key) break
+      for (const n of (input.shots[j]?.characters || '').split(/[、,，/]+/)) {
+        if (n.trim()) names.add(n.trim())
+      }
+    }
+    return [...names].join('、')
+  }
   const processShot = async (i: number, item: Item) => {
     const current = input.shots[i]
     const row = read(current.id)
     if (!row) throw new Error('分镜已删除')
     const curSceneKey = sceneKeyOf(row, i)
     const sameScene = Boolean(i > 0 && curSceneKey && curSceneKey === sceneState.key)
-    if (!sameScene) sceneState = { key: curSceneKey }
+    if (!sameScene) sceneState = { key: curSceneKey, cast: collectSceneCast(i, curSceneKey) }
     if (!input.redo && (row.videoUrl || row.composedVideoUrl)) {
       if (!sceneState.anchorImage && row.firstFrameImage && fs.existsSync(getAbsolutePath(row.firstFrameImage))) {
         sceneState.anchorImage = row.firstFrameImage
@@ -276,7 +286,8 @@ export async function startRun(input: RunInput) {
       : tailImage
     const context = { previous: summary(i - 1), current: shot.parse(current), next: summary(i + 1),
       refs: current.images.length, first: !!first, tail: !!fusionBase, sameScene,
-      blocking: sameScene ? sceneState.blocking : undefined, quality: planQuality }
+      blocking: sameScene ? sceneState.blocking : undefined,
+      sceneCast: sceneState.cast || undefined, quality: planQuality }
     const analyze = () => decide(context, current, first, fusionBase, sameScene ? sceneState.anchorImage : undefined)
     const plan = await analyze().catch(() => run.stopping ? null : analyze())
     if (!plan) return
