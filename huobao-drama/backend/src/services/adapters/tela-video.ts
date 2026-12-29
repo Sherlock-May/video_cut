@@ -122,7 +122,7 @@ export async function resolveTelaPreferredAssets(
   mode = 'auto',
 ): Promise<{ checkpoint?: string; videoVae?: string; loras?: Array<{ absPath: string; strength: number }> }> {
   try {
-    const resp = await fetch(`${stripTrailingSlash(baseUrl)}/api/models`, { signal: AbortSignal.timeout(5_000) })
+    const resp = await fetch(`${stripTrailingSlash(baseUrl)}/api/models`, { signal: AbortSignal.timeout(15_000) })
     if (!resp.ok) throw new Error('Tela 模型列表读取失败')
     const models = (await resp.json()) as {
       djModes?: string[]

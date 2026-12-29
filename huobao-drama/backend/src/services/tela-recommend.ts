@@ -58,6 +58,7 @@ export function parseRecommendation(text: string, modes: string[]) {
 
 export type FrameInput = Pick<Context, 'current' | 'previous' | 'next' | 'first' | 'refs'> & {
   tail: boolean
+  tailIsAnchor?: boolean
   quality: '480p' | '720p'
   sameScene?: boolean
   blocking?: string
@@ -68,11 +69,11 @@ export function frameChoices(input: FrameInput, installed: string[]) {
   const fast = input.quality === '480p'
   const single = fast ? ['pi2'] : ['auto', 'fp16'].filter(m => m === 'auto' || installed.includes(m))
   const canFusion = Boolean(input.previous && input.tail && input.refs > 0 && input.refs < 9)
-  // 同场连贯镜头已有上一镜尾帧时禁止丢弃尾帧重画，强制通过 fusion / tail 继承站位与环境
+  // 同场连贯镜头已有上一镜尾帧或同场基准帧时禁止丢弃重画，强制通过 fusion / tail 继承站位与环境
   const lockSameScene = !fast && Boolean(input.sameScene) && canFusion
   const choices: Record<string, string[]> = lockSameScene ? {} : { draw: single }
   if (input.first) choices.keep = single
-  if (input.previous && input.tail) choices.tail = single
+  if (input.previous && input.tail && !input.tailIsAnchor) choices.tail = single
   if (canFusion) choices.fusion = single
   if (!fast && !lockSameScene && input.refs > 0) choices.refs = installed.includes('fast') ? [...single, 'fast'] : single
   return choices
@@ -85,7 +86,7 @@ keep 复用适合当前开场的已有首帧。draw 仅用于新场景开场或�
 全员座位表与空间轴线规则（180° 轴线）：必须在 blocking 中简短标明本场全员的左右站位、坐/站与朝向（如「左卡座林辰与沈清雪面向右，右卡座马化腾面向左」）。若 sceneCast 包含 3 人及以上，必须在首镜即规划全员固定座位；后续双人镜或单人镜严格沿用该全员座位，严禁让新开口角色顶替前面角色原本的座位，严禁左右互换越轴。
 景别与服装道具连续性：若上一镜尾帧已推进到近景/特写且本镜仍是同一对话延续，严禁无故弹回远景全景重走一遍。人物服装严格忠于原图，严禁自行添加领带、墨镜、现代手机等未描述物件；剧本中后段才拿出的道具严禁提前画在开场首帧桌面上。
 FL2VA vs Ref2VA 路由规则：默认 useRefs=false（走 FL2VA 硬锁首帧第 0 帧，避免开头跳帧与人物瞬移）。只要单人/双人正侧脸已在首帧画清且全镜不切去拍首帧未出现的人物，优先 useRefs=false。只要本镜后半段会切去拍首帧未出现的新人物、3 人以上群戏大幅切反打、或首帧为纯背影需转身露正脸，必须设 useRefs=true（走 Ref2VA 附带全员原图防换脸换装）。tail 固定走 FL2VA；480p 只用单首帧。
-choices 列出合法 frame 及各自可选 mode，严格遵守。480p 只用 pi2 极速两步。720p 优先正式画质，auto 为 Pika，fp16 适合暗部光影渐变，fast 为多参考 FastH3 Omni，适合多人复杂动作。
+choices 列出合法 frame 及各自可选 mode，严格遵守：仅当 choices 中包含 fusion 时才可选 fusion；若上一镜尚无可用尾帧（choices 无 fusion），必须选 draw。480p 只用 pi2 极速两步。720p 优先正式画质，auto 为 Pika，fp16 适合暗部光影渐变，fast 为多参考 FastH3 Omni，适合多人复杂动作。
 只输出 JSON {"frame":"fusion","mode":"auto","useRefs":false,"blocking":"本场全员画面左右站位与朝向，80字以内","reason":"结合图像和前后镜头解释，100字以内","opening":"只描述开场瞬间的主体左右位置、姿态、机位和光线","motion":"仅写人物五官发型服装、左右站位与场景光线连续性约束"}。opening、motion、blocking 不要写图片编号、时间、台词或后续剧情，不编造任何动作，不改变剧本。`
 
 export function parseFramePlan(text: string, choices: Record<string, string[]>, forceFusion = false) {
@@ -102,6 +103,10 @@ export function parseFramePlan(text: string, choices: Record<string, string[]>, 
   if (forceFusion) {
     plan.frame = 'fusion'
     plan.mode = 'auto'
+  }
+  // 模型在无可用尾帧（choices 无 fusion/tail）时仍误选 fusion/tail，安全降级到 draw 防同场连环失败
+  if (!choices[plan.frame] && ['fusion', 'tail'].includes(plan.frame) && choices.draw) {
+    plan.frame = 'draw'
   }
   if (!choices[plan.frame]?.includes(plan.mode)) throw new Error('推荐与可用素材或档位不匹配')
   return plan

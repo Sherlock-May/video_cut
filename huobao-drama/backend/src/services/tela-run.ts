@@ -279,13 +279,13 @@ export async function startRun(input: RunInput) {
     const tail = prev?.videoUrl || prev?.composedVideoUrl
     item.stage = 'AI 视觉分析'
     const tailImage = tail && fs.existsSync(getAbsolutePath(tail)) ? await extractTail(row.id, tail) : undefined
-    // 若上一镜为纯空镜/无人物特写，同场 fusion 回退借用本场最近含人物的基准帧锁定座位与站位
+    // 同场时：若上一镜失败无尾帧或为纯空镜/无人物特写，回退借用本场已有的基准帧锁定座位与站位
     const prevHadChars = Boolean(summary(i - 1)?.characters.trim())
-    const fusionBase = (sameScene && !prevHadChars && sceneState.anchorImage && fs.existsSync(getAbsolutePath(sceneState.anchorImage)))
-      ? sceneState.anchorImage
-      : tailImage
+    const anchorReady = Boolean(sameScene && sceneState.anchorImage && fs.existsSync(getAbsolutePath(sceneState.anchorImage)))
+    const useAnchorFallback = anchorReady && (!tailImage || !prevHadChars)
+    const fusionBase = useAnchorFallback ? sceneState.anchorImage : tailImage
     const context = { previous: summary(i - 1), current: shot.parse(current), next: summary(i + 1),
-      refs: current.images.length, first: !!first, tail: !!fusionBase, sameScene,
+      refs: current.images.length, first: !!first, tail: !!fusionBase, tailIsAnchor: useAnchorFallback, sameScene,
       blocking: sameScene ? sceneState.blocking : undefined,
       sceneCast: sceneState.cast || undefined, quality: planQuality }
     const analyze = () => decide(context, current, first, fusionBase, sameScene ? sceneState.anchorImage : undefined)

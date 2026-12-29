@@ -44,6 +44,12 @@ test('融合图占第一个位置，默认走 FL2VA 硬锁首帧并透传轴线�
   const guarded = compileFramePlan(planFl2va, { ...ctx, current: { ...shot, characters: '林辰、沈清雪、沈万山', prompt: offFramePrompt } },
     ['scene', 'linchen', 'shenwanshan', 'shenqingxue'], ['办公室', '林辰', '沈万山', '沈清雪'], 'prev', '林辰特写')
   assert.equal(guarded.route, 'anchor')
+  // 同场缺上一镜尾帧：有 anchor 回退时仅开放 fusion（不开放 tail）；无任何尾帧时模型误选 fusion 自动回退 draw 防连环失败
+  const anchorChoices = frameChoices({ ...ctx, tailIsAnchor: true }, [])
+  assert.equal(anchorChoices.tail, undefined)
+  assert.ok(anchorChoices.fusion)
+  const noTailChoices = frameChoices({ ...ctx, tail: false }, [])
+  assert.equal(parseFramePlan('{"frame":"fusion","mode":"auto","reason":"同场"}', noTailChoices).frame, 'draw')
 })
 test('480P 限制两步模式，切镜和第一镜不能借用不存在的尾帧', () => {
   const context = { previous: null, current: shot, next: null, first: false, refs: 2, tail: true, quality: '480p' as const }
