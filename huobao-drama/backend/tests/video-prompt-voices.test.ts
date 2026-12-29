@@ -162,4 +162,14 @@ test('update_storyboard ignores null fields filled by OpenAI Responses strict to
   assert.equal(linkedChars.length, 4)
 })
 
+test('dramas without any uploaded character voice omit #voice examples and forbid # tokens', async () => {
+  const silentDrama = db.insert(schema.dramas).values({ title: 'No voices', ...timestamps }).returning().get()
+  const silentEp = db.insert(schema.episodes).values({ dramaId: silentDrama.id, episodeNumber: 1, title: 'Ep1', scriptContent: '测试', ...timestamps }).returning().get()
+  db.insert(schema.characters).values({ name: '无音色角色', dramaId: silentDrama.id, voiceAudioUrl: null, ...timestamps }).run()
+  const rc = buildAgentRequestContext({ dramaId: silentDrama.id, episodeId: silentEp.id, language: 'zh' })
+  const instructions = String(await agentRegistry.storyboard_breaker.getInstructions({ requestContext: rc }))
+  assert.doesNotMatch(instructions, /available_voice_references/)
+  assert.match(instructions, /严禁出现任何 `#角色名`/)
+})
+
 test.after(async () => { db.$client.close(); await fs.rm(root, { recursive: true, force: true }) })

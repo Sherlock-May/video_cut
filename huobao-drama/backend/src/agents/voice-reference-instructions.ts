@@ -40,7 +40,17 @@ const instructions: Record<string, string> = {
 - 저장 전 화자/이미지/음색 연결을 확인한다. video_prompt에는 원래 #이름 토큰을 저장한다. 오디오 URL, Base64, 공급자 오디오 번호는 쓰지 않는다. 번호 변환은 영상 생성 단계에서 수행한다.`,
 }
 
-export function getVoiceReferenceInstructions(agentType: string, language?: string | null): string {
+const noVoiceInstructions: Record<string, string> = {
+  zh: '## 音色引用约束\n- 当前项目没有任何角色上传音色，video_prompt 中严禁出现任何 `#角色名` 音色标签（只使用 `@角色名` 引用画面形象）。',
+  en: '## Voice reference constraint\n- No character in this project has an uploaded voice; never write `#CharacterName` voice tokens in video_prompt (use `@CharacterName` for visuals only).',
+  ja: '## 音声参照の制約\n- このプロジェクトには音声登録済みのキャラクターがいないため、video_prompt に `#名前` タグを一切書かないでください（映像参照は `@名前` のみ）。',
+  ko: '## 음색 참조 제약\n- 이 프로젝트에는 음색이 등록된 캐릭터가 없으므로 video_prompt에 `#이름` 태그를 절대 쓰지 마세요(시각 참조는 `@이름`만 사용).',
+}
+
+export function getVoiceReferenceInstructions(agentType: string, language?: string | null, hasAnyVoice = true): string {
   if (agentType !== 'prompt_generator' && agentType !== 'storyboard_breaker') return ''
-  return instructions[language || 'zh'] || instructions.zh
+  const lang = language || 'zh'
+  return hasAnyVoice
+    ? (instructions[lang] || instructions.zh)
+    : (noVoiceInstructions[lang] || noVoiceInstructions.zh)
 }

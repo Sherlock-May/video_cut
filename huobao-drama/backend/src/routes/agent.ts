@@ -192,6 +192,7 @@ app.post('/:type/stream', async (c) => {
     let stepCachedTokens = 0
     let finalUsage: any = null
     let streamError: unknown = null
+    let streamErrorFromTool = false
     let hasMutated = false
     let savedBatches = 0
 
@@ -237,7 +238,13 @@ app.post('/:type/stream', async (c) => {
           const toolName = normalizeToolName(chunk)
           const resultStr = normalizeToolResult(chunk)
           collectedResults.push({ toolName, result: resultStr })
-          const mutatedNow = isMutationTool(toolName) && !isToolResultFailure(chunk)
+          const toolFailed = isToolResultFailure(chunk)
+          const mutatedNow = isMutationTool(toolName) && !toolFailed
+          // 模型在单次 tool-error 后自愈重试成功时，清除该临时工具错误，避免误判整轮失败
+          if (!toolFailed && streamErrorFromTool) {
+            streamError = null
+            streamErrorFromTool = false
+          }
           if (mutatedNow) {
             hasMutated = true
             savedBatches++
@@ -252,9 +259,11 @@ app.post('/:type/stream', async (c) => {
           })
         } else if (chunkType === 'tool-error') {
           streamError = chunk?.payload?.error ?? chunk?.error ?? new Error('Agent 工具执行失败')
+          streamErrorFromTool = true
         } else if (chunkType === 'error') {
           // Mastra v1.17 fullStream 遇到模型超时/上游报错时不会 throw，而是产出 error chunk 后正常结束循环
           streamError = chunk?.payload?.error ?? chunk?.error ?? chunk?.payload ?? new Error('Agent 流式执行异常')
+          streamErrorFromTool = false
         } else if (chunkType === 'step-finish') {
           const u = extractTokenCounts(chunk?.payload?.output?.usage ?? chunk?.payload?.usage ?? chunk?.usage)
           stepInputTokens += u.inputTokens

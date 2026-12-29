@@ -19,7 +19,9 @@ import { imagePromptTools } from './tools/image-prompt-tools.js'
 import { loadAgentSkills } from './skills.js'
 import { loadAgentPromptFile, loadBasePromptFile } from './prompts.js'
 import { buildLanguageDirective } from './language.js'
-import { getContentLanguageFromRC } from './context.js'
+import { and, eq, isNull } from 'drizzle-orm'
+import { db, schema } from '../db/index.js'
+import { getContentLanguageFromRC, getDramaId } from './context.js'
 import { getVoiceReferenceInstructions } from './voice-reference-instructions.js'
 import {
   buildTextModelFetch,
@@ -280,7 +282,14 @@ function buildInstructions(type: string) {
     const baseInstructions = promptFile?.instructions || defaults.instructions
     const skillInstructions = await loadAgentSkills(type, lang)
     const languageDirective = buildLanguageDirective(lang)
-    const voiceInstructions = getVoiceReferenceInstructions(type, lang)
+    const dramaId = getDramaId(requestContext)
+    const hasAnyVoice = dramaId
+      ? (await db.select({ voiceAudioUrl: schema.characters.voiceAudioUrl })
+          .from(schema.characters)
+          .where(and(eq(schema.characters.dramaId, dramaId), isNull(schema.characters.deletedAt))))
+          .some(c => Boolean(c.voiceAudioUrl?.trim()))
+      : true
+    const voiceInstructions = getVoiceReferenceInstructions(type, lang, hasAnyVoice)
     return [baseInstructions, skillInstructions, voiceInstructions, languageDirective]
       .filter(Boolean)
       .join('\n\n')

@@ -8,6 +8,7 @@ import { EXTRACT_TARGETS, getExtractionStatus, startExtraction, type ExtractTarg
 import { getVideoPromptBatchStatus, startVideoPromptBatch } from '../services/video-prompts.js'
 import { captureScriptSnapshot, captureStoryboardsSnapshot, listEpisodeSnapshots, restoreEpisodeSnapshot, type SnapshotType } from '../services/snapshots.js'
 import { getStylingsByCharacterIds, serializeCharactersWithStylings } from '../services/character-stylings.js'
+import { runs as telaRuns } from '../services/tela-run.js'
 
 const app = new Hono()
 
@@ -250,6 +251,26 @@ app.get('/:episode_id/storyboards', async (c) => {
         .map(p => toSnakeCase(p)),
     }
   }))
+})
+
+// DELETE /episodes/:episode_id/storyboards — 直接清空本集全部分镜（不建备份快照，供重新拆分前调用）
+app.delete('/:episode_id/storyboards', async (c) => {
+  const episodeId = Number(c.req.param('episode_id'))
+  const [ep] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, episodeId))
+  if (!ep) return notFound(c, '剧集不存在')
+  if (telaRuns.get(episodeId)?.running) return badRequest(c, '本集正在自动生成视频，请先停止后再重新拆分')
+
+  const existing = await db.select({ id: schema.storyboards.id })
+    .from(schema.storyboards)
+    .where(eq(schema.storyboards.episodeId, episodeId))
+  const ids = existing.map(r => r.id)
+  if (ids.length) {
+    await db.delete(schema.storyboardCharacters).where(inArray(schema.storyboardCharacters.storyboardId, ids))
+    await db.delete(schema.storyboardProps).where(inArray(schema.storyboardProps.storyboardId, ids))
+    await db.delete(schema.storyboards).where(eq(schema.storyboards.episodeId, episodeId))
+  }
+  await db.update(schema.episodes).set({ duration: 0, updatedAt: now() }).where(eq(schema.episodes.id, episodeId))
+  return success(c, { deleted: ids.length })
 })
 
 // GET /episodes/:id/pipeline-status — 流水线进度

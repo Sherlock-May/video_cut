@@ -3368,7 +3368,19 @@ function pollVideoPromptBatch(attempts = 240) {
   }
   scheduleTimer(() => tick(attempts), 2500)
 }
-function doBreakdown() {
+async function doBreakdown() {
+  if (rn.value || !epId.value) return
+  if (sbs.value.length) {
+    try {
+      await episodeAPI.clearStoryboards(epId.value)
+      sbs.value = []
+      selectedSb.value = null
+      selectedVideoSbIds.value = []
+    } catch (e) {
+      toastError(e)
+      return
+    }
+  }
   const charList = chars.value.length
     ? chars.value.map(c => {
       const stList = Array.isArray(c.stylings) && c.stylings.length

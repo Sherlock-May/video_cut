@@ -219,6 +219,90 @@ test('POST /agent/:type/stream emits refreshHint on save_storyboards, propagates
   }
 })
 
+test('POST /agent/:type/stream recovers when a tool-error is followed by a successful retry tool-result', async () => {
+  let attempts = 0
+  const flakyTool = createTool({
+    id: 'save_storyboards',
+    description: 'fails first, succeeds second',
+    inputSchema: z.object({ storyboards: z.array(z.object({ shot_number: z.number() })) }),
+    execute: async ({ storyboards }) => {
+      attempts++
+      if (attempts === 1) throw new Error('temporary validation error')
+      return { count: storyboards.length }
+    },
+  })
+
+  let step = 0
+  const mockModel = {
+    specificationVersion: 'v3',
+    provider: 'openai',
+    modelId: 'test-model',
+    supportedUrls: {},
+    async doStream() {
+      step++
+      if (step <= 2) {
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({
+                type: 'tool-call',
+                toolCallId: `tc_${step}`,
+                toolName: 'save_storyboards',
+                input: JSON.stringify({ storyboards: [{ shot_number: 1 }] }),
+              })
+              controller.enqueue({
+                type: 'finish',
+                finishReason: { unified: 'tool-calls', raw: 'STOP' },
+                usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } },
+              })
+              controller.close()
+            },
+          }),
+        }
+      }
+      return {
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: 'text-delta', id: 't1', delta: '完成' })
+            controller.enqueue({
+              type: 'finish',
+              finishReason: { unified: 'stop', raw: 'STOP' },
+              usage: { inputTokens: { total: 10 }, outputTokens: { total: 5 } },
+            })
+            controller.close()
+          },
+        }),
+      }
+    },
+    async doGenerate() { throw new Error('unused') },
+  }
+
+  const fakeAgent = new Agent({
+    id: 'storyboard_breaker',
+    name: '分镜拆解',
+    instructions: 'test',
+    model: mockModel as any,
+    tools: { save_storyboards: flakyTool },
+  })
+  const origGetAgent = mastra.getAgent.bind(mastra)
+  ;(mastra as any).getAgent = (name: string) => (name === 'storyboard_breaker' ? fakeAgent : origGetAgent(name as any))
+  try {
+    const app = new Hono()
+    app.route('/api/v1/agent', agentRoute)
+    const res = await app.request('/api/v1/agent/storyboard_breaker/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drama_id: 1, episode_id: 1, message: 'split' }),
+    })
+    assert.equal(res.status, 200)
+    const raw = await res.text()
+    assert.match(raw, /event: done/)
+    assert.doesNotMatch(raw, /event: error/)
+  } finally {
+    ;(mastra as any).getAgent = origGetAgent
+  }
+})
+
 test('storyboard prompt and skill files consistently enforce small batches without conflicting one-shot instruction', () => {
   const skillDir = path.resolve(__dirname, '../workspace/skills/storyboard-breaker')
   const promptDir = path.resolve(__dirname, '../workspace/prompts')
