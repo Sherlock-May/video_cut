@@ -6,6 +6,10 @@
  * - GET  /api/jobs    -> { jobs: JobRecord[] }
  * - GET  /api/outputs/:filename
  */
+import fs from 'node:fs'
+import path from 'node:path'
+import { STORAGE_ROOT } from '../../utils/paths.js'
+import { downloadVideo } from '../video-download.js'
 import type {
   VideoProviderAdapter,
   ProviderRequest,
@@ -89,13 +93,15 @@ export async function uploadMediaToTela(baseUrl: string, source: string | null |
   return uploadTelaFile(baseUrl, new Blob([new Uint8Array(buffer)], { type: mime }), `ref.${ext}`)
 }
 
+const uploadedLocalCache = new Map<string, string>()
+
 export async function uploadTelaFile(baseUrl: string, file: Blob, name: string) {
   const form = new FormData()
   form.append('file', file, name)
   const resp = await fetch(`${stripTrailingSlash(baseUrl)}/api/uploads`, {
     method: 'POST',
     body: form,
-    signal: AbortSignal.timeout(60_000),
+    signal: AbortSignal.timeout(300_000),
   })
   if (!resp.ok) {
     throw new Error(`Tela upload failed (${resp.status}): ${(await resp.text()).slice(0, 200)}`)
@@ -103,6 +109,16 @@ export async function uploadTelaFile(baseUrl: string, file: Blob, name: string) 
   const data = (await resp.json()) as { absPath?: string }
   if (!data.absPath) throw new Error('Tela upload response missing absPath')
   return data.absPath
+}
+
+export async function uploadLocalTelaFile(baseUrl: string, absPath: string, name: string, mime = 'application/octet-stream') {
+  const st = await fs.promises.stat(absPath)
+  const key = `${stripTrailingSlash(baseUrl)}|${absPath}|${st.size}|${Math.trunc(st.mtimeMs)}`
+  const cached = uploadedLocalCache.get(key)
+  if (cached) return cached
+  const remote = await uploadTelaFile(baseUrl, await fs.openAsBlob(absPath, { type: mime }), name)
+  uploadedLocalCache.set(key, remote)
+  return remote
 }
 
 export const telaModes = ['auto', 'pi2', 'pi4', 'spectral', 'fast', 'control', 'tao', 'fp16', 'relayvsr-x2', 'seedvr2-7b']
@@ -195,6 +211,70 @@ export function sanitizeTelaVideoPrompt(raw: string, withAudio: boolean): string
   return guards.length ? `${guards.join('')}\n${text}` : text
 }
 
+export function buildTelaDecodeRequest(config: Pick<AIConfig, 'baseUrl' | 'apiKey'>, segments: string[], crf = 15): ProviderRequest {
+  if (!segments.length) throw new Error('Tela 连续解码需要至少 1 段潜空间文件')
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`
+  return {
+    url: `${stripTrailingSlash(config.baseUrl)}/api/jobs`,
+    method: 'POST',
+    headers,
+    body: {
+      mode: 'Decode',
+      prompt: '',
+      width: 32,
+      height: 32,
+      frames: 5,
+      crf,
+      djDecodeSegments: segments,
+    },
+  }
+}
+
+/** 将本地一段或多段 .safetensors 潜空间上传至云端 Tela 执行连续 VAE 解码并拉回单条无接缝 MP4 */
+export async function decodeTelaLatentChain(
+  config: Pick<AIConfig, 'baseUrl' | 'apiKey'>,
+  localLatentAbsPaths: string[],
+  outFilename: string,
+): Promise<string> {
+  const baseUrl = stripTrailingSlash(config.baseUrl)
+  const uploaded: string[] = []
+  for (let i = 0; i < localLatentAbsPaths.length; i++) {
+    const abs = localLatentAbsPaths[i]
+    if (!fs.existsSync(abs)) throw new Error(`待解码潜空间文件不存在: ${abs}`)
+    const remote = await uploadLocalTelaFile(baseUrl, abs, `seg${i + 1}.safetensors`)
+    uploaded.push(remote)
+  }
+  const req = buildTelaDecodeRequest(config, uploaded, 15)
+  const subResp = await fetch(req.url, { method: req.method, headers: req.headers, body: JSON.stringify(req.body), signal: AbortSignal.timeout(60_000) })
+  if (!subResp.ok) throw new Error(`Tela decode submit failed (${subResp.status}): ${(await subResp.text()).slice(0, 200)}`)
+  const subData = await subResp.json() as any
+  const jobId = String(subData?.job?.id || '')
+  if (!jobId) throw new Error('Tela decode response missing job.id')
+  const headers: Record<string, string> = {}
+  if (config.apiKey) headers.Authorization = `Bearer ${config.apiKey}`
+  for (let attempt = 0; attempt < 180; attempt++) {
+    await new Promise(r => setTimeout(r, 2500))
+    const poll = await fetch(`${baseUrl}/api/jobs`, { headers, signal: AbortSignal.timeout(15_000) })
+    if (!poll.ok) continue
+    const data = await poll.json() as { jobs?: any[] }
+    const job = (data.jobs || []).find(j => String(j.id) === jobId)
+    if (!job) continue
+    if (job.status === 'failed' || job.status === 'cancelled') throw new Error(`Tela decode ${job.status}: ${job.error || ''}`)
+    if (job.status === 'completed') {
+      const outputUrl = job.outputUrl && /^https?:\/\//.test(job.outputUrl)
+        ? job.outputUrl
+        : `${baseUrl}/api/outputs/${job.outputFilename}`
+      const tmpRel = await downloadVideo(outputUrl, Date.now())
+      const targetAbs = path.join(STORAGE_ROOT, 'videos', outFilename)
+      await fs.promises.mkdir(path.dirname(targetAbs), { recursive: true })
+      await fs.promises.rename(path.join(STORAGE_ROOT, tmpRel.replace(/^static\//, '')), targetAbs)
+      return `static/videos/${outFilename}`
+    }
+  }
+  throw new Error('Tela decode timed out')
+}
+
 export class TelaVideoAdapter implements VideoProviderAdapter {
   provider = 'tela'
 
@@ -204,16 +284,18 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
 
     const firstFrame = (record.firstFrameUrl || record.imageUrl || '').trim()
     const lastFrame = (record.lastFrameUrl || '').trim()
+    const extendFrom = (record.telaExtendFrom || '').trim()
     const refImages = parseUrlArray(record.referenceImageUrls)
     const [width, height] = resolveTelaSize(record.aspectRatio, record.resolution)
     const frames = alignTelaFrames(record.duration)
     const mode = record.telaMode || 'auto'
     if (!telaModes.includes(mode)) throw new Error('未知的 Tela 模式')
     const withAudio = mode !== 'tao' && record.generateAudio !== false && record.generateAudio !== 0
-    const cleanPrompt = sanitizeTelaVideoPrompt(firstFrame ? prompt.replace(/@图片\d+/g, '') : prompt, withAudio)
+    const isFl2va = Boolean(firstFrame || extendFrom)
+    const cleanPrompt = sanitizeTelaVideoPrompt(isFl2va ? prompt.replace(/@图片\d+/g, '') : prompt, withAudio)
 
     const body: Record<string, any> = {
-      mode: firstFrame ? 'FL2VA' : refImages.length ? 'Ref2VA' : 'T2VA',
+      mode: isFl2va ? 'FL2VA' : refImages.length ? 'Ref2VA' : 'T2VA',
       prompt: cleanPrompt,
       width,
       height,
@@ -228,7 +310,7 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
     }
     if (mode === 'fast') Object.assign(body, { sampler: 'euler', steps: 8, cfg: 1 })
     if (mode === 'relayvsr-x2' || mode === 'seedvr2-7b') body.upscaler = { model: mode, scale: 2 }
-    else if (mode !== 'auto' && mode !== 'fast') body.djMode = mode
+    else if (mode !== 'auto' && mode !== 'fast' && !(extendFrom && mode === 'spectral')) body.djMode = mode
     if (record.telaUpscaler && !body.upscaler && mode !== 'tao') body.upscaler = { model: record.telaUpscaler, scale: 2 }
     if (mode === 'tao') body.canvas = record.telaSource
     if (mode === 'control') body.djControl = record.telaSource
@@ -245,11 +327,20 @@ export class TelaVideoAdapter implements VideoProviderAdapter {
     if (record.telaLoras?.length) {
       body.loras = record.telaLoras
     }
-    if (firstFrame) {
+    if (extendFrom) {
+      const extFrames = Number(record.telaExtendFrames) > 0 ? Math.round(Number(record.telaExtendFrames)) : 39
+      body.djExtend = extendFrom.includes(':') ? extendFrom : `${extendFrom}:${extFrames}`
+      if (record.telaPrefixNoiseAug != null && Number.isFinite(Number(record.telaPrefixNoiseAug))) {
+        body.djPrefixNoiseAug = Number(record.telaPrefixNoiseAug)
+      }
+    } else if (firstFrame) {
       body.firstFrame = firstFrame
       if (lastFrame) body.lastFrame = lastFrame
     } else if (refImages.length) {
       body.refs = refImages.map(absPath => ({ absPath, kind: 'image' }))
+    }
+    if (record.telaDecodeOff) {
+      body.djDecodeOff = true
     }
 
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }

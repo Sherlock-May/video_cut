@@ -19,9 +19,11 @@ test('融合图占第一个位置，默认走 FL2VA 硬锁首帧并透传轴线�
   assert.equal(choices.refs, undefined)
   assert.ok(choices.fusion && choices.tail)
   const planFl2va = parseFramePlan('{"frame":"fusion","mode":"auto","useRefs":false,"blocking":"左侧办公室窗户，右侧林辰面向左","reason":"同场换景别","motion":"保持发型"}', choices)
-  const fl2vaResult = compileFramePlan(planFl2va, ctx, ['scene', 'man'], ['办公室', '林辰'], 'prev', '@图片2林辰起身')
+  const fl2vaResult = compileFramePlan(planFl2va, { ...ctx, current: { ...ctx.current, shotType: '单人近景特写', angle: '过肩反打' } }, ['scene', 'man'], ['办公室', '林辰'], 'prev', '@图片2林辰起身')
   assert.equal(fl2vaResult.route, 'first')
   assert.equal(fl2vaResult.blocking, '左侧办公室窗户，右侧林辰面向左')
+  assert.ok(fl2vaResult.imagePrompt.includes('本镜景别机位：单人近景特写 / 过肩反打'))
+  assert.ok(fl2vaResult.imagePrompt.includes('严禁机械照搬@图片1旧构图'))
   assert.ok(fl2vaResult.imagePrompt.includes('空间站位（严禁越轴互换）：左侧办公室窗户，右侧林辰面向左'))
   assert.ok(fl2vaResult.videoPrompt.includes('保持人物左右站位不越轴：左侧办公室窗户，右侧林辰面向左'))
   assert.ok(!fl2vaResult.videoPrompt.includes('@图片'))
@@ -59,6 +61,40 @@ test('480P 限制两步模式，切镜和第一镜不能借用不存在的尾帧
   assert.deepEqual(choices.refs, ['auto', 'fp16', 'fast'])
   assert.throws(() => parseFramePlan('{"frame":"tail","mode":"fast","reason":"x"}', choices))
   assert.equal(parseFramePlan('{"frame":"refs","mode":"fast","reason":"x"}', choices).frame, 'refs')
+})
+
+test('同场潜空间续写（extend）：仅在支持 extend 且有上镜潜空间且未超链上限时开放，达硬上限自动收口刷新', () => {
+  const base = {
+    previous: shot, current: { ...shot, prompt: '沈清雪放下手机盘问林辰' }, next: null,
+    first: false, refs: 2, tail: true, sameScene: true, latent: true,
+    chainCount: 1, chainDurationSec: 10, quality: '720p' as const,
+  }
+  const canExt = frameChoices(base, ['spectral', 'extend'])
+  assert.deepEqual(canExt.extend, ['auto'])
+  const plan = parseFramePlan('{"frame":"extend","mode":"auto","reason":"同场连续对话无缝续写"}', canExt)
+  const compiled = compileFramePlan(plan, base, ['scene', 'man'], ['车厢', '林辰'], 'prev', '开场')
+  assert.equal(compiled.frame, 'extend')
+  assert.equal(compiled.route, 'extend')
+  assert.equal(compiled.mode, 'auto')
+  assert.equal(compiled.imagePrompt, '')
+  assert.deepEqual(compiled.imageRefs, [])
+
+  // 超过硬上限（>=4段 或 >=36秒）自动关闭 extend 强制换机位刷新
+  assert.equal(frameChoices({ ...base, chainCount: 4 }, ['extend']).extend, undefined)
+  assert.equal(frameChoices({ ...base, chainDurationSec: 36 }, ['extend']).extend, undefined)
+  // 跨场景或缺少潜空间时不开放 extend，且模型误选 extend 时安全回退 fusion/draw
+  const cross = frameChoices({ ...base, sameScene: false }, ['extend'])
+  assert.equal(cross.extend, undefined)
+  assert.equal(parseFramePlan('{"frame":"extend","mode":"auto","reason":"误选"}', cross).frame, 'fusion')
+
+  // 若开场首帧提示词已包含全部角色，后半段提及旁观角色不应误判为切镜换人（保持 FL2VA first 开启潜空间连拍）
+  const triad = {
+    ...base,
+    current: { ...shot, characters: '林辰、沈清雪、马化腾', prompt: '0-5秒：马化腾与林辰对话。\n5-9秒：沈清雪微笑旁观。' },
+  }
+  const fPlan = parseFramePlan('{"frame":"fusion","mode":"auto","useRefs":false,"reason":"斜前35度三人同框"}', { fusion: ['auto'] })
+  const fCompiled = compileFramePlan(fPlan, triad, ['scene', 'a', 'b', 'c'], ['茶餐厅', '林辰', '沈清雪', '马化腾'], 'prev', '茶餐厅三人同框：林辰、沈清雪、马化腾清晰入画')
+  assert.equal(fCompiled.route, 'first')
 })
 
 test('模拟整集串行生成，保留成片，失败继续，等待上镜保存后取尾帧', { skip: !process.env.FFMPEG_BIN, timeout: 60000 }, async t => {

@@ -10,10 +10,12 @@ import { now } from '../utils/response.js'
 import { getAbsolutePath, readImageAsCompressedDataUrl } from '../utils/storage.js'
 import { ffmpeg, checkFfmpegSuite } from '../utils/ffmpeg.js'
 import { getConfigById } from './ai.js'
+import { decodeTelaLatentChain } from './adapters/tela-video.js'
 import { generateImage, generateVideo, recoverVideoTask } from './generation.js'
 import { getDramaStylePrompt } from './style-preset.js'
 import { resolveStoryboardVoiceReferences } from './character-voice-references.js'
 import { safeTaskError } from './video-download.js'
+import { extractVideoPoster } from '../utils/video-poster.js'
 import { compileFramePlan, frameChoices, frameInstructions, parseFramePlan, shot, type FrameInput } from './tela-recommend.js'
 
 export async function extractTail(id: number, videoUrl: string) {
@@ -113,7 +115,7 @@ export async function prepareDirector(selection: z.infer<typeof singleFrameInput
     const result = await agent.generate(pictures.length ? [{ role: 'user', content: [{ type: 'text', text }, ...pictures] }] : text,
       { abortSignal: AbortSignal.timeout(90000) })
     const plan = parseFramePlan(result.text, allowed, force)
-    if ('quality' in selection && selection.quality === '720p' && djModes.includes('spectral') && plan.mode === 'auto') {
+    if ('quality' in selection && selection.quality === '720p' && djModes.includes('spectral') && plan.mode === 'auto' && plan.frame !== 'extend') {
       plan.mode = 'spectral'
     }
     return compileFramePlan(plan, context, source.images, source.labels, tail, source.imagePrompt)
@@ -162,20 +164,30 @@ export function findMissingBoundAssets(storyboardIds: number[]): string[] {
   return [...missing]
 }
 
+const withShotMeta = (s: z.infer<typeof shot> | null, row?: typeof schema.storyboards.$inferSelect | null) => s ? {
+  ...s,
+  shotType: s.shotType || row?.shotType || undefined,
+  angle: s.angle || row?.angle || undefined,
+  movement: s.movement || row?.movement || undefined,
+} : null
+
 export async function recommendSingle(input: z.infer<typeof singleFrameInput>) {
   const sb = schema.storyboards
   const current = db.select().from(sb).where(and(eq(sb.id, input.id), isNull(sb.deletedAt))).get()
   if (!current) throw new Error('分镜不存在')
   const siblings = db.select().from(sb).where(and(eq(sb.episodeId, current.episodeId), isNull(sb.deletedAt)))
     .orderBy(asc(sb.storyboardNumber), asc(sb.id)).all()
-  const prev = siblings[siblings.findIndex(s => s.id === current.id) - 1]
+  const idx = siblings.findIndex(s => s.id === current.id)
+  const prev = siblings[idx - 1]
+  const nextRow = siblings[idx + 1]
   const video = prev?.videoUrl || prev?.composedVideoUrl
   const tail = video && fs.existsSync(getAbsolutePath(video)) ? await extractTail(current.id, video) : undefined
   const first = input.first ? current.firstFrameImage : null
   const sameScene = Boolean(prev && ((current.sceneId && prev.sceneId === current.sceneId)
     || (input.previous?.scene?.trim() && input.current.scene?.trim() && input.previous.scene.trim() === input.current.scene.trim())))
   const decide = await prepareDirector(input)
-  return decide({ previous: input.previous, current: input.current, next: input.next, refs: input.images.length,
+  return decide({ previous: withShotMeta(input.previous, prev), current: withShotMeta(input.current, current)!,
+    next: withShotMeta(input.next, nextRow), refs: input.images.length,
     first: !!first, tail: !!tail, sameScene, quality: '720p' }, input, first, tail)
 }
 
@@ -215,17 +227,52 @@ export async function startRun(input: RunInput) {
     throw new Error('以下已绑定资产尚未生成图片，请先到「资产制作」补齐后再一键生成：' + missingAssets.join('、'))
   }
   const decide = await prepareDirector(input)
+  const videoCfg = (await getConfigById(input.video_config_id))!
+  let supportsExtend = false
+  try {
+    const r = await fetch(videoCfg.baseUrl.replace(/\/+$/, '') + '/api/models', {
+      signal: AbortSignal.timeout(8000), headers: videoCfg.apiKey ? { Authorization: 'Bearer ' + videoCfg.apiKey } : {},
+    })
+    if (r.ok) {
+      const m = await r.json() as { djModes?: string[] }
+      supportsExtend = Array.isArray(m.djModes) && m.djModes.includes('extend')
+    }
+  } catch { /* ignore */ }
   const style = await getDramaStylePrompt(drama.id)
   checkIdle()
   const run: Run = { running: true, stopping: false, quality: input.quality,
     items: rows.map(r => ({ number: r.storyboardNumber, stage: '等待' })) }
   runs.set(episode.id, run)
   const read = (id: number) => db.select().from(sb).where(and(eq(sb.id, id), eq(sb.episodeId, episode.id), isNull(sb.deletedAt))).get()
-  const summary = (i: number) => input.shots[i] ? shot.parse(input.shots[i]) : null
+  const summary = (i: number) => input.shots[i] ? withShotMeta(shot.parse(input.shots[i]), rows[i]) : null
   const ratio = drama.aspectRatio || '16:9'
   // sr：按 720P 规划首帧与模式，实际以 480P 生成后在同一任务内 RelayVSR 二倍超分
   const planQuality = input.quality === 'sr' ? '720p' : input.quality
   const sr = input.quality === 'sr'
+  const canChainExtend = supportsExtend && !sr && input.quality === '720p'
+  // 同场潜空间连拍链（仅存本地持久化 .safetensors 路径，场尾或换机位时单次 tela decode 连续解码成一条无接缝 MP4）
+  const latentChain: Array<{ sbId: number; item: Item; latentPath: string; duration: number; firstFrame?: string }> = []
+  const flushLatentChain = async () => {
+    if (!latentChain.length) return
+    const chain = latentChain.splice(0)
+    for (const c of chain) c.item.stage = '连续解码'
+    const outName = chain.length > 1
+      ? `chain-${chain[0].sbId}-${chain[chain.length - 1].sbId}-${Date.now()}.mp4`
+      : `shot-${chain[0].sbId}-${Date.now()}.mp4`
+    const mergedRel = await decodeTelaLatentChain(
+      videoCfg,
+      chain.map(c => getAbsolutePath(c.latentPath)),
+      outName,
+    )
+    await extractVideoPoster(mergedRel)
+    const ts = now()
+    db.transaction(tx => {
+      for (const c of chain) {
+        tx.update(sb).set({ videoUrl: mergedRel, updatedAt: ts }).where(eq(sb.id, c.sbId)).run()
+      }
+    })
+    for (const c of chain) c.item.stage = '完成'
+  }
   // 同场空间站位追踪：同一场景连续分镜共享全员名单、左右站位备忘与全景基准帧，切场时重置
   let sceneState: { key: string; cast: string; blocking?: string; anchorImage?: string } = { key: '', cast: '' }
   const sceneKeyOf = (row: typeof rows[number] | null | undefined, idx: number) =>
@@ -246,8 +293,14 @@ export async function startRun(input: RunInput) {
     if (!row) throw new Error('分镜已删除')
     const curSceneKey = sceneKeyOf(row, i)
     const sameScene = Boolean(i > 0 && curSceneKey && curSceneKey === sceneState.key)
-    if (!sameScene) sceneState = { key: curSceneKey, cast: collectSceneCast(i, curSceneKey) }
+    const nextRow = i + 1 < rows.length ? rows[i + 1] : null
+    const sameSceneNext = Boolean(nextRow && curSceneKey && curSceneKey === sceneKeyOf(nextRow, i + 1))
+    if (!sameScene) {
+      await flushLatentChain()
+      sceneState = { key: curSceneKey, cast: collectSceneCast(i, curSceneKey) }
+    }
     if (!input.redo && (row.videoUrl || row.composedVideoUrl)) {
+      await flushLatentChain()
       if (!sceneState.anchorImage && row.firstFrameImage && fs.existsSync(getAbsolutePath(row.firstFrameImage))) {
         sceneState.anchorImage = row.firstFrameImage
       }
@@ -266,6 +319,15 @@ export async function startRun(input: RunInput) {
       return
     }
     if (last?.status === 'failed' && last.errorCode === 'submission_unknown') throw new Error('原任务提交状态未知，请先核对上游')
+    // 断点续链：若该分镜已生成并落盘 .safetensors 潜空间但尚未连续解码，重试时直接复用避免重复跑 GPU
+    if (!input.redo && canChainExtend && last?.status === 'completed'
+      && last.localPath?.toLowerCase().endsWith('.safetensors')
+      && fs.existsSync(getAbsolutePath(last.localPath))) {
+      if (row.firstFrameImage && current.characters.trim() && !sceneState.anchorImage) sceneState.anchorImage = row.firstFrameImage
+      latentChain.push({ sbId: row.id, item, latentPath: last.localPath, duration: current.duration, firstFrame: row.firstFrameImage || undefined })
+      item.stage = '待连续解码'
+      return
+    }
     const prompt = current.prompt.trim() || current.description.trim()
     if (!prompt) throw new Error('缺少提示词和画面描述')
     const imageTask = latest('image')
@@ -276,16 +338,21 @@ export async function startRun(input: RunInput) {
     if (run.stopping) return
     const first = read(row.id)?.firstFrameImage
     const prev = i ? read(rows[i - 1].id) : null
+    const prevInChain = sameScene && latentChain.length > 0 && latentChain[latentChain.length - 1].sbId === prev?.id
     const tail = prev?.videoUrl || prev?.composedVideoUrl
     item.stage = 'AI 视觉分析'
-    const tailImage = tail && fs.existsSync(getAbsolutePath(tail)) ? await extractTail(row.id, tail) : undefined
-    // 同场时：若上一镜失败无尾帧或为纯空镜/无人物特写，回退借用本场已有的基准帧锁定座位与站位
+    let tailImage = tail && fs.existsSync(getAbsolutePath(tail)) ? await extractTail(row.id, tail) : undefined
+    // 同场时：若上一镜尚未解码（在潜空间链中）或为纯空镜，借用链内基准帧让导演评估是否继续 extend 或换机位 fusion
     const prevHadChars = Boolean(summary(i - 1)?.characters.trim())
     const anchorReady = Boolean(sameScene && sceneState.anchorImage && fs.existsSync(getAbsolutePath(sceneState.anchorImage)))
     const useAnchorFallback = anchorReady && (!tailImage || !prevHadChars)
-    const fusionBase = useAnchorFallback ? sceneState.anchorImage : tailImage
-    const context = { previous: summary(i - 1), current: shot.parse(current), next: summary(i + 1),
-      refs: current.images.length, first: !!first, tail: !!fusionBase, tailIsAnchor: useAnchorFallback, sameScene,
+    const chainPreview = prevInChain ? (latentChain[latentChain.length - 1].firstFrame || sceneState.anchorImage) : undefined
+    const fusionBase = useAnchorFallback ? sceneState.anchorImage : (tailImage || chainPreview)
+    const chainCount = prevInChain ? latentChain.length : 0
+    const chainDurationSec = prevInChain ? latentChain.reduce((s, c) => s + c.duration, 0) : 0
+    const context = { previous: summary(i - 1), current: summary(i)!, next: summary(i + 1),
+      refs: current.images.length, first: !!first, tail: !!fusionBase, tailIsAnchor: useAnchorFallback || prevInChain,
+      latent: prevInChain, chainCount, chainDurationSec, sameScene,
       blocking: sameScene ? sceneState.blocking : undefined,
       sceneCast: sceneState.cast || undefined, quality: planQuality }
     const analyze = () => decide(context, current, first, fusionBase, sameScene ? sceneState.anchorImage : undefined)
@@ -294,6 +361,43 @@ export async function startRun(input: RunInput) {
     Object.assign(item, plan)
     if (plan.blocking) sceneState.blocking = plan.blocking
     if (run.stopping) return
+
+    // 路径 A：潜空间 39 帧无缝续写（extend）
+    if (plan.frame === 'extend' && prevInChain) {
+      const prevLatent = latentChain[latentChain.length - 1].latentPath
+      const voices = await resolveStoryboardVoiceReferences(plan.videoPrompt, row.id, [])
+      if (run.stopping) return
+      item.stage = '潜空间续写'
+      const latentRel = await waitTask(await generateVideo({
+        storyboardId: row.id, dramaId: drama.id, configId: input.video_config_id, model: input.videoModel,
+        duration: current.duration, resolution: '720p', aspectRatio: ratio, generateAudio: true,
+        prompt: style ? style + '，\n' + voices.prompt : voices.prompt, referenceAudioUrls: voices.audioUrls,
+        telaExtendFrom: prevLatent, telaExtendFrames: 39, telaPrefixNoiseAug: 0.05, telaDecodeOff: true,
+        telaMode: 'auto', forceNew: last?.status === 'failed',
+      }))
+      latentChain.push({ sbId: row.id, item, latentPath: latentRel, duration: current.duration })
+      const newSec = latentChain.reduce((s, c) => s + c.duration, 0)
+      if (!sameSceneNext || latentChain.length >= 4 || newSec >= 36) {
+        await flushLatentChain()
+      } else {
+        item.stage = '待连续解码'
+      }
+      return
+    }
+
+    // 路径 B：非续写（换机位 fusion / draw / keep / tail）— 若上镜仍在潜空间链中，先连续解码落盘再抽真实尾帧
+    if (latentChain.length > 0) {
+      await flushLatentChain()
+      const refreshedPrev = i ? read(rows[i - 1].id) : null
+      const refreshedTail = refreshedPrev?.videoUrl || refreshedPrev?.composedVideoUrl
+      if (refreshedTail && fs.existsSync(getAbsolutePath(refreshedTail))) {
+        tailImage = await extractTail(row.id, refreshedTail)
+        if (plan.frame === 'fusion' && plan.imageRefs.length > 0) {
+          plan.imageRefs = [tailImage, ...plan.imageRefs.slice(1)]
+        }
+      }
+    }
+
     let frame = plan.frame === 'keep' ? first : undefined
     if (plan.frame === 'tail' && tailImage) {
       item.stage = '提取尾帧'
@@ -314,27 +418,55 @@ export async function startRun(input: RunInput) {
     if (run.stopping) return
     const fresh = read(row.id)
     if (!fresh || fresh.videoUrl !== row.videoUrl || fresh.composedVideoUrl !== row.composedVideoUrl) { item.stage = '保留'; return }
-    item.stage = '生成视频'
-    await waitTask(await generateVideo({
+    // 同场且下一镜仍在同一场景且走 FL2VA 单首帧时，先输出 .safetensors 潜空间文件供下一镜无缝 --extend 续写
+    const startChain = canChainExtend && sameSceneNext && plan.route === 'first'
+    item.stage = startChain ? '生成潜空间' : '生成视频'
+    const outRel = await waitTask(await generateVideo({
       storyboardId: row.id, dramaId: drama.id, configId: input.video_config_id, model: input.videoModel,
       duration: current.duration, resolution: sr ? '480p' : input.quality, aspectRatio: ratio, generateAudio: true,
       prompt: style ? style + '，\n' + voices.prompt : voices.prompt, referenceAudioUrls: voices.audioUrls,
       firstFrameUrl: plan.route === 'first' ? frame! : undefined,
       referenceImageUrls: plan.route === 'anchor' ? [frame!, ...current.images] : frame ? [] : current.images,
-      telaMode: plan.mode, telaUpscaler: sr ? 'relayvsr-x2' : undefined, forceNew: last?.status === 'failed',
+      telaMode: plan.mode, telaUpscaler: sr ? 'relayvsr-x2' : undefined,
+      telaDecodeOff: startChain || undefined, forceNew: last?.status === 'failed',
     }))
-    item.stage = '完成'
+    if (startChain && outRel.toLowerCase().endsWith('.safetensors')) {
+      latentChain.push({ sbId: row.id, item, latentPath: outRel, duration: current.duration, firstFrame: frame || undefined })
+      item.stage = '待连续解码'
+    } else {
+      item.stage = '完成'
+    }
   }
   async function execute() {
-    for (const [i, item] of run.items.entries()) {
-      if (run.stopping) break
-      try { await processShot(i, item) }
-      catch (error) { item.stage = '失败'; item.error = safeTaskError(error) }
+    try {
+      for (const [i, item] of run.items.entries()) {
+        if (run.stopping) break
+        try { await processShot(i, item) }
+        catch (error) {
+          if (latentChain.length > 0) {
+            await flushLatentChain().catch((flushErr) => {
+              for (const it of run.items) {
+                if (it.stage === '连续解码' || it.stage === '待连续解码') { it.stage = '失败'; it.error = safeTaskError(flushErr) }
+              }
+            })
+          }
+          item.stage = '失败'; item.error = safeTaskError(error)
+        }
+      }
+      if (latentChain.length > 0) {
+        try { await flushLatentChain() }
+        catch (error) {
+          for (const item of run.items) {
+            if (item.stage === '连续解码' || item.stage === '待连续解码') { item.stage = '失败'; item.error = safeTaskError(error) }
+          }
+        }
+      }
+    } finally {
+      if (run.stopping) for (const item of run.items) {
+        if (!['保留', '完成', '失败'].includes(item.stage)) item.stage = '已停止'
+      }
+      run.running = false
     }
-    if (run.stopping) for (const item of run.items) {
-      if (!['保留', '完成', '失败'].includes(item.stage)) item.stage = '已停止'
-    }
-    run.running = false
   }
   void execute()
   return run

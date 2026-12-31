@@ -29,4 +29,5 @@ id_ed25519*
 outputs/
 *.mp4
 *.webm
+*.safetensors
 *.log

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { TelaVideoAdapter, alignTelaFrames, resolveTelaSize, resolveTelaPreferredAssets, sanitizeTelaVideoPrompt, validateTelaOptions } from '../src/services/adapters/tela-video.js'
+import { TelaVideoAdapter, alignTelaFrames, buildTelaDecodeRequest, resolveTelaSize, resolveTelaPreferredAssets, sanitizeTelaVideoPrompt, validateTelaOptions } from '../src/services/adapters/tela-video.js'
 
 const cfg = {
   provider: 'tela',
@@ -134,4 +134,31 @@ test('sanitizeTelaVideoPrompt 清除外语国别词、拟声词，规范内心�
   assert.ok(out.includes('严禁生成任何字幕条') && out.includes('no background music'))
   const silent = sanitizeTelaVideoPrompt('纯画面测试', false)
   assert.ok(silent.includes('严禁生成任何字幕条') && !silent.includes('no background music'))
+})
+
+test('Tela 潜空间续写（djExtend/djDecodeOff）自动关闭 spectral 避免引擎冲突，并可构造 Decode 连续解码请求', () => {
+  const adapter = new TelaVideoAdapter()
+  const extReq = adapter.buildGenerateRequest(cfg, {
+    id: 11,
+    prompt: '放下大哥大侧脸盘问',
+    duration: 9,
+    aspectRatio: '16:9',
+    telaMode: 'spectral',
+    telaExtendFrom: '/content/tela-webui/uploads/seg1.safetensors',
+    telaExtendFrames: 39,
+    telaPrefixNoiseAug: 0.05,
+    telaDecodeOff: true,
+  } as any)
+  assert.equal(extReq.body.mode, 'FL2VA')
+  assert.equal(extReq.body.djExtend, '/content/tela-webui/uploads/seg1.safetensors:39')
+  assert.equal(extReq.body.djPrefixNoiseAug, 0.05)
+  assert.equal(extReq.body.djDecodeOff, true)
+  assert.equal(extReq.body.djMode, undefined)
+  assert.equal(extReq.body.firstFrame, undefined)
+
+  const decodeReq = buildTelaDecodeRequest(cfg, ['/u/s1.safetensors', '/u/s2.safetensors'])
+  assert.equal(decodeReq.url, 'http://127.0.0.1:8787/api/jobs')
+  assert.equal(decodeReq.body.mode, 'Decode')
+  assert.deepEqual(decodeReq.body.djDecodeSegments, ['/u/s1.safetensors', '/u/s2.safetensors'])
+  assert.equal(decodeReq.body.crf, 15)
 })

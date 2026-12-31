@@ -4485,8 +4485,8 @@ async function clearShotFirstFrame(sb) {
 const telaMode = ref('auto')
 const telaSeed = ref('')
 const controlClip = ref('')
-const frameLabels = { keep: '复用当前首帧', tail: '用上一镜尾帧', draw: '绘制新首帧', fusion: '融合重绘', refs: '多参考图直出' }
-const routeLabels = { first: 'FL2VA · 严格首帧', anchor: 'Ref2VA · 首帧构图 + 原始素材', refs: 'Ref2VA · 原始素材' }
+const frameLabels = { keep: '复用当前首帧', tail: '用上一镜尾帧', draw: '绘制新首帧', fusion: '融合重绘', extend: '潜空间连拍', refs: '多参考图直出' }
+const routeLabels = { first: 'FL2VA · 严格首帧', extend: 'FL2VA · 潜空间无缝续写', anchor: 'Ref2VA · 首帧构图 + 原始素材', refs: 'Ref2VA · 原始素材' }
 const frameAdvice = ref(null)
 const frameBusy = ref(false)
 const appliedFrame = ref(null)

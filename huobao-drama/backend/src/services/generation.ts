@@ -15,11 +15,12 @@ import { now } from '../utils/response.js'
 import { downloadFile, fetchImageAsCompressedDataUrl, generateImageThumb, readImageAsCompressedDataUrl, readImageAsDataUrl, saveBase64Image } from '../utils/storage.js'
 import { extractVideoPoster } from '../utils/video-poster.js'
 import { getImageAdapter, getVideoAdapter } from './adapters/registry.js'
-import { resolveTelaPreferredAssets, uploadMediaToTela, uploadTelaFile, validateTelaOptions } from './adapters/tela-video.js'
+import { resolveTelaPreferredAssets, uploadLocalTelaFile, uploadMediaToTela, uploadTelaFile, validateTelaOptions } from './adapters/tela-video.js'
 import type { AIConfig } from './adapters/types.js'
 import { calculateFiremuxImageCost, calculateFiremuxVideoCost, isFiremuxBaseUrl, type FiremuxCostResult } from './firemux-pricing.js'
 import { signPublicStaticUrl } from '../middleware/auth.js'
 import { buildChannelKey, defaultConcurrencyLimit, isChannelTaskActive, scheduleChannelTask } from './task-queue.js'
+import { acquireImageRateLimitSlot, noteImageRateLimitCooldown } from './image-rate-limiter.js'
 import { logTaskError, logTaskPayload, logTaskProgress, logTaskStart, logTaskSuccess, logTaskWarn, redactUrl } from '../utils/task-logger.js'
 
 type TaskType = 'image' | 'video'
@@ -29,8 +30,9 @@ const videoSubmissions = new Set<number>()
 
 function enqueueGenerationTask(id: number, type: TaskType, config: AIConfig, job: () => Promise<void>) {
   if (activeTasks.has(id) || isChannelTaskActive(id)) return
-  const limit = config.maxConcurrency ?? defaultConcurrencyLimit(type)
-  const channelKey = buildChannelKey(type, config.provider, config.id)
+  // 所有图片生成强制共用单一串行队列，配合持久化限速器严守 120s 最多 3 张、间隔 ≥41.5s
+  const limit = type === 'image' ? 1 : (config.maxConcurrency ?? defaultConcurrencyLimit(type))
+  const channelKey = type === 'image' ? 'image:global' : buildChannelKey(type, config.provider, config.id)
   scheduleChannelTask(
     channelKey,
     limit,
@@ -105,6 +107,10 @@ interface GenerateVideoParams {
   telaMode?: string
   telaSource?: string
   telaUpscaler?: string
+  telaExtendFrom?: string
+  telaExtendFrames?: number
+  telaPrefixNoiseAug?: number
+  telaDecodeOff?: boolean
   promptExtend?: boolean
   watermark?: boolean
   configId?: number
@@ -194,6 +200,10 @@ export async function generateVideo(params: GenerateVideoParams): Promise<number
       telaMode: config.provider === 'tela' ? params.telaMode : undefined,
       telaSource: config.provider === 'tela' ? params.telaSource : undefined,
       telaUpscaler: config.provider === 'tela' ? params.telaUpscaler : undefined,
+      telaExtendFrom: config.provider === 'tela' ? params.telaExtendFrom : undefined,
+      telaExtendFrames: config.provider === 'tela' ? params.telaExtendFrames : undefined,
+      telaPrefixNoiseAug: config.provider === 'tela' ? params.telaPrefixNoiseAug : undefined,
+      telaDecodeOff: config.provider === 'tela' ? params.telaDecodeOff : undefined,
       promptExtend: params.promptExtend,
       watermark: params.watermark,
     })
@@ -341,18 +351,25 @@ async function processTask(id: number, config: AIConfig) {
       let resolvedReferenceImageUrls = await normalizeVideoReferenceUrls(params.referenceImageUrls)
       let telaAssets: Awaited<ReturnType<typeof resolveTelaPreferredAssets>> = {}
       let telaSource: string | undefined
+      let telaExtendFrom: string | undefined
       if (config.provider.toLowerCase() === 'tela') {
-        const first = Boolean(resolvedFirstFrameUrl || resolvedImageUrl)
+        const hasExtend = Boolean(params.telaExtendFrom)
+        const first = Boolean(resolvedFirstFrameUrl || resolvedImageUrl || hasExtend)
         if (!first && resolvedReferenceImageUrls.length !== (params.referenceImageUrls?.length ?? 0)) {
           throw new Error('视频参考图缺失或重复，已停止生成以避免图片编号错位')
         }
-        if ((params.firstFrameUrl || params.imageUrl) && !first) throw new Error('首帧文件读取失败')
-        const error = validateTelaOptions(params.telaMode ?? 'auto', params.telaSource, first, resolvedReferenceImageUrls.length, !!resolvedLastFrameUrl)
+        if ((params.firstFrameUrl || params.imageUrl) && !resolvedFirstFrameUrl && !resolvedImageUrl) throw new Error('首帧文件读取失败')
+        const effectiveTelaMode = hasExtend && params.telaMode === 'spectral' ? 'auto' : (params.telaMode ?? 'auto')
+        const error = validateTelaOptions(effectiveTelaMode, params.telaSource, first, resolvedReferenceImageUrls.length, !!resolvedLastFrameUrl)
         if (error) throw new Error(error)
-        telaAssets = await resolveTelaPreferredAssets(config.baseUrl, first, params.telaMode)
+        telaAssets = await resolveTelaPreferredAssets(config.baseUrl, first, effectiveTelaMode)
         if (params.telaSource) {
           const file = getAbsolutePath(params.telaSource.replace(/^\//, ''))
           telaSource = await uploadTelaFile(config.baseUrl, await fs.openAsBlob(file, { type: 'video/mp4' }), 'source.mp4')
+        }
+        if (params.telaExtendFrom) {
+          const file = getAbsolutePath(params.telaExtendFrom.replace(/^\//, ''))
+          telaExtendFrom = await uploadLocalTelaFile(config.baseUrl, file, 'prefix.safetensors')
         }
         if (first) resolvedReferenceImageUrls = []
         resolvedImageUrl = await uploadMediaToTela(config.baseUrl, resolvedImageUrl)
@@ -391,6 +408,10 @@ async function processTask(id: number, config: AIConfig) {
         telaSource,
         telaVideoVae: telaAssets.videoVae,
         telaUpscaler: params.telaUpscaler,
+        telaExtendFrom,
+        telaExtendFrames: params.telaExtendFrames,
+        telaPrefixNoiseAug: params.telaPrefixNoiseAug,
+        telaDecodeOff: params.telaDecodeOff,
         telaLoras: telaAssets.loras,
       }))
     }
@@ -416,6 +437,9 @@ async function processTask(id: number, config: AIConfig) {
     const maxSubmitAttempts = 4
     const serializedBody = isMultipart ? (body as FormData) : JSON.stringify(body)
     for (let attempt = 0; attempt < maxSubmitAttempts; attempt++) {
+      if (type === 'image') {
+        await acquireImageRateLimitSlot(id, attempt === 0 ? 'submit' : `retry-${attempt}`)
+      }
       resp = await fetchWithConnectRetry(
         url,
         {
@@ -443,6 +467,14 @@ async function processTask(id: number, config: AIConfig) {
       )
       if (resp.status !== 429 || attempt === maxSubmitAttempts - 1) break
       const retryHeader = Number(resp.headers.get('Retry-After'))
+      if (type === 'image') {
+        const extraCooldownMs = Number.isFinite(retryHeader) && retryHeader > 0
+          ? Math.max(retryHeader * 1000, 41_500)
+          : 45_000
+        noteImageRateLimitCooldown(extraCooldownMs)
+        logTaskWarn(label, 'rate-limited-retry', { id, provider: config.provider, attempt: attempt + 1, waitMs: extraCooldownMs })
+        continue
+      }
       const waitMs = Number.isFinite(retryHeader) && retryHeader > 0
         ? Math.min(retryHeader * 1000, 30_000)
         : [2_000, 5_000, 10_000][attempt] ?? 10_000
@@ -769,13 +801,14 @@ async function handleVideoComplete(
   try {
     const localPath = record.localPath && fs.existsSync(getAbsolutePath(record.localPath))
       ? record.localPath : await downloadVideo(videoUrl, record.id)
+    const isLatent = localPath.toLowerCase().endsWith('.safetensors')
     await db.update(schema.sysTask).set({ localPath, stage: 'saving', updatedAt: now() }).where(eq(schema.sysTask.id, record.id))
-    await extractVideoPoster(localPath)
-    // 完成状态与业务回写原子提交；恢复旧任务不能覆盖用户后来生成的视频。
+    if (!isLatent) await extractVideoPoster(localPath)
+    // 完成状态与业务回写原子提交；潜空间 .safetensors 不覆写 storyboard.videoUrl，待整链连续解码后统一写回 MP4。
     db.transaction(tx => {
       const newer = record.storyboardId ? tx.select({ id: schema.sysTask.id }).from(schema.sysTask)
         .where(and(eq(schema.sysTask.storyboardId, record.storyboardId), eq(schema.sysTask.type, 'video'), gt(schema.sysTask.id, record.id))).get() : null
-      if (record.storyboardId && !newer) tx.update(schema.storyboards)
+      if (record.storyboardId && !newer && !isLatent) tx.update(schema.storyboards)
         .set({ videoUrl: localPath, duration: duration || undefined, updatedAt: now() })
         .where(eq(schema.storyboards.id, record.storyboardId)).run()
       tx.update(schema.sysTask).set({
@@ -917,7 +950,7 @@ async function normalizeReferenceImages(refs: string[] | null | undefined): Prom
     return value
   }))
 
-  return normalized.filter((item): item is string => !!item).slice(0, 6)
+  return normalized.filter((item): item is string => !!item).slice(0, 9)
 }
 
 async function normalizeVideoReferenceUrl(value: string | null | undefined): Promise<string | null> {

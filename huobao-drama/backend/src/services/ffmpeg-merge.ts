@@ -33,6 +33,62 @@ export interface ClipStreamProbe {
 export interface MergeOptions {
   storyboardIds?: number[]
   burnSubtitles?: boolean
+  /** 切点音频柔化时长（毫秒，默认 25ms，设为 0 关闭），仅在多段接缝处极短微淡化消除底噪咔哒声且保持零音画漂移 */
+  audioSeamFadeMs?: number
+}
+
+/** 去重相邻共享同一连续解码链 videoUrl 的分镜，确保整场潜空间解码 MP4 只拼入一次不重复播放 */
+export function collapseSharedVideoClips<T extends { url: string }>(clips: T[]): T[] {
+  const out: T[] = []
+  for (const clip of clips) {
+    if (out.length > 0 && out[out.length - 1].url === clip.url) continue
+    out.push(clip)
+  }
+  return out
+}
+
+/** 为连续共享同一条连续解码 MP4 的分镜按计划时长比例分摊真实成片时长，保证 SRT/ASS 字幕不漂移 */
+export function resolveChainedSubtitleDurations(
+  items: Array<{ url?: string | null; plannedDuration: number; actualFileDuration: number }>,
+): number[] {
+  const result = new Array<number>(items.length)
+  let i = 0
+  while (i < items.length) {
+    const url = items[i].url
+    let j = i + 1
+    while (url && j < items.length && items[j].url === url) j++
+    if (j === i + 1) {
+      result[i] = items[i].actualFileDuration
+    } else {
+      const totalActual = items[i].actualFileDuration
+      const totalPlanned = items.slice(i, j).reduce((s, x) => s + Math.max(0.5, x.plannedDuration || 5), 0)
+      for (let k = i; k < j; k++) {
+        result[k] = totalActual * (Math.max(0.5, items[k].plannedDuration || 5) / totalPlanned)
+      }
+    }
+    i = j
+  }
+  return result
+}
+
+/** 生成带切点微淡化的音频拼接滤镜（不改变任一段总时长，仅在相邻切点处做极短淡出/淡入消除咔哒断层） */
+export function buildAudioSeamChain(
+  inputIdx: number,
+  clipIdx: number,
+  totalClips: number,
+  durationSec: number,
+  fadeMs: number,
+): string {
+  const base = `[${inputIdx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS`
+  const fadeSec = Math.min(Math.max(0, fadeMs) / 1000, Math.max(0, durationSec / 4))
+  if (totalClips <= 1 || fadeSec <= 0) return `${base}[a${clipIdx}]`
+  const fades: string[] = []
+  if (clipIdx > 0) fades.push(`afade=t=in:st=0:d=${fadeSec.toFixed(3)}`)
+  if (clipIdx < totalClips - 1) {
+    const outStart = Math.max(0, durationSec - fadeSec)
+    fades.push(`afade=t=out:st=${outStart.toFixed(3)}:d=${fadeSec.toFixed(3)}`)
+  }
+  return fades.length ? `${base},${fades.join(',')}[a${clipIdx}]` : `${base}[a${clipIdx}]`
 }
 
 export function probeClipStream(filePath: string, fallbackDuration = 5): Promise<ClipStreamProbe> {
@@ -117,7 +173,7 @@ export async function mergeEpisodeVideos(
   const opts: MergeOptions = Array.isArray(optionsOrIds)
     ? { storyboardIds: optionsOrIds }
     : (optionsOrIds || {})
-  const { storyboardIds, burnSubtitles = false } = opts
+  const { storyboardIds, burnSubtitles = false, audioSeamFadeMs = 25 } = opts
 
   const [drama] = await db.select().from(schema.dramas).where(eq(schema.dramas.id, dramaId))
   const [episode] = await db.select().from(schema.episodes).where(eq(schema.episodes.id, episodeId))
@@ -131,10 +187,11 @@ export async function mergeEpisodeVideos(
     storyboards = storyboards.filter(sb => allow.has(sb.id))
   }
 
-  // 允许部分拼接:按镜号顺序拼接已生成的镜头,未生成的跳过
-  const clips = storyboards
+  // 允许部分拼接:按镜号顺序拼接已生成的镜头,未生成的跳过；连续共享同一条连续解码链视频的镜头自动去重避免重复播放
+  const rawClips = storyboards
     .map(sb => ({ sb, url: sb.videoUrl || sb.composedVideoUrl }))
     .filter(c => Boolean(c.url)) as { sb: typeof storyboards[number]; url: string }[]
+  const clips = collapseSharedVideoClips(rawClips)
 
   if (clips.length === 0) throw new Error('所选镜头还没有可拼接的视频')
 
@@ -170,6 +227,7 @@ export async function mergeEpisodeVideos(
     aspectRatio: drama?.aspectRatio,
     resolution: episode?.resolution,
     burnSubtitles,
+    audioSeamFadeMs,
     title: `${drama?.title || 'Drama'} EP${episode?.episodeNumber || episodeId}`,
   }).catch(async err => {
     logTaskError('MergeTask', 'episode-merge', { mergeId, episodeId, error: err.message })
@@ -186,7 +244,7 @@ async function doMerge(
   mergeId: number,
   episodeId: number,
   clips: { sb: typeof schema.storyboards.$inferSelect; url: string }[],
-  meta: { aspectRatio?: string | null; resolution?: string | null; burnSubtitles: boolean; title: string },
+  meta: { aspectRatio?: string | null; resolution?: string | null; burnSubtitles: boolean; audioSeamFadeMs: number; title: string },
 ) {
   const tempDir = path.join(STORAGE_ROOT, 'temp')
   const outputDir = path.join(STORAGE_ROOT, 'merged')
@@ -206,21 +264,46 @@ async function doMerge(
     let copied = false
 
     if (canCopy) {
-      // 快速通道：全片段同分辨率、同像素格式且均有音轨
+      // 快速通道：视频流 100% 无损 copy；多镜头且启用切点柔化时仅对音轨做 25ms 接缝微淡化消除咔哒断层
       const listPath = path.join(tempDir, `${uuid()}.txt`)
       tempFilesToClean.push(listPath)
       const listContent = probes.map(p => `file '${p.filePath.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n')
       fs.writeFileSync(listPath, listContent, 'utf-8')
+      const smoothAudio = probes.length > 1 && meta.audioSeamFadeMs > 0
 
       copied = await new Promise<boolean>(resolve => {
-        ffmpeg()
+        let cmd = ffmpeg()
           .input(listPath)
           .inputOptions(['-f', 'concat', '-safe', '0'])
-          .outputOptions([
+        if (smoothAudio) {
+          const audioFilters: string[] = []
+          const audioLabels: string[] = []
+          probes.forEach((p, idx) => {
+            cmd = cmd.input(p.filePath)
+            audioFilters.push(buildAudioSeamChain(idx + 1, idx, probes.length, p.durationSec, meta.audioSeamFadeMs))
+            audioLabels.push(`[a${idx}]`)
+          })
+          audioFilters.push(`${audioLabels.join('')}concat=n=${probes.length}:v=0:a=1[outa]`)
+          cmd
+            .complexFilter(audioFilters.join(';'))
+            .outputOptions([
+              '-map', '0:v',
+              '-map', '[outa]',
+              '-fflags', '+genpts',
+              '-c:v', 'copy',
+              '-c:a', 'aac',
+              '-ar', '48000',
+              '-b:a', '128k',
+              '-movflags', '+faststart',
+            ])
+        } else {
+          cmd.outputOptions([
             '-fflags', '+genpts',
             '-c', 'copy',
             '-movflags', '+faststart',
           ])
+        }
+        cmd
           .output(outputPath)
           .on('end', () => resolve(true))
           .on('error', () => resolve(false))
@@ -241,9 +324,7 @@ async function doMerge(
           `pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${fps},format=yuv420p[v${idx}]`,
         )
         if (p.hasAudio) {
-          filterParts.push(
-            `[${idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asetpts=PTS-STARTPTS[a${idx}]`,
-          )
+          filterParts.push(buildAudioSeamChain(idx, idx, probes.length, p.durationSec, meta.audioSeamFadeMs))
         } else {
           const dur = Math.max(0.5, p.durationSec).toFixed(3)
           filterParts.push(

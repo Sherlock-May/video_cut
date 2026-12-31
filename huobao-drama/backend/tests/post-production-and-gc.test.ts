@@ -18,7 +18,7 @@ const {
   formatSrt,
   formatAss,
 } = await import('../src/services/subtitle.ts')
-const { needsNormalizedFilterGraph, resolveTargetCanvas } = await import('../src/services/ffmpeg-merge.ts')
+const { buildAudioSeamChain, collapseSharedVideoClips, needsNormalizedFilterGraph, resolveChainedSubtitleDurations, resolveTargetCanvas } = await import('../src/services/ffmpeg-merge.ts')
 const { createZipArchiveBuffer, exportEpisodeJianyingDraft } = await import('../src/services/jianying-export.ts')
 const {
   captureScriptSnapshot,
@@ -78,6 +78,37 @@ test('FFmpeg normalization detector triggers on missing audio or heterogeneous d
 
   assert.deepEqual(resolveTargetCanvas('9:16', '1080p'), { width: 1080, height: 1920 })
   assert.deepEqual(resolveTargetCanvas('16:9', '720p'), { width: 1280, height: 720 })
+
+  // 切点音频柔化：首段只淡出尾、中段首尾柔化、尾段只淡入头；单段或 fadeMs=0 不加淡化
+  const firstSeam = buildAudioSeamChain(1, 0, 3, 6.0, 25)
+  assert.ok(!firstSeam.includes('afade=t=in') && firstSeam.includes('afade=t=out:st=5.975:d=0.025'))
+  const midSeam = buildAudioSeamChain(2, 1, 3, 8.0, 25)
+  assert.ok(midSeam.includes('afade=t=in:st=0:d=0.025,afade=t=out:st=7.975:d=0.025'))
+  const lastSeam = buildAudioSeamChain(3, 2, 3, 5.0, 25)
+  assert.ok(lastSeam.includes('afade=t=in:st=0:d=0.025') && !lastSeam.includes('afade=t=out'))
+  assert.ok(!buildAudioSeamChain(0, 0, 1, 6.0, 25).includes('afade'))
+  assert.ok(!buildAudioSeamChain(1, 0, 3, 6.0, 0).includes('afade'))
+
+  // 同场潜空间连续解码链：相邻共享同一 videoUrl 的镜头拼接时去重不重复播放，字幕按计划时长比例分摊真实链总时长
+  const clips = [
+    { sb: { storyboardNumber: 1, duration: 8 }, url: 'static/videos/s1.mp4' },
+    { sb: { storyboardNumber: 2, duration: 10 }, url: 'static/videos/chain-2-3.mp4' },
+    { sb: { storyboardNumber: 3, duration: 10 }, url: 'static/videos/chain-2-3.mp4' },
+    { sb: { storyboardNumber: 4, duration: 7 }, url: 'static/videos/s4.mp4' },
+  ]
+  const deduped = collapseSharedVideoClips(clips)
+  assert.deepEqual(deduped.map(c => c.url), ['static/videos/s1.mp4', 'static/videos/chain-2-3.mp4', 'static/videos/s4.mp4'])
+
+  const subDurs = resolveChainedSubtitleDurations([
+    { url: 'static/videos/s1.mp4', plannedDuration: 8, actualFileDuration: 8.7 },
+    { url: 'static/videos/chain-2-3.mp4', plannedDuration: 10, actualFileDuration: 19.3 },
+    { url: 'static/videos/chain-2-3.mp4', plannedDuration: 9, actualFileDuration: 19.3 },
+    { url: 'static/videos/s4.mp4', plannedDuration: 7, actualFileDuration: 7.3 },
+  ])
+  assert.equal(subDurs[0], 8.7)
+  assert.ok(Math.abs(subDurs[1] + subDurs[2] - 19.3) < 0.001)
+  assert.ok(subDurs[1] > subDurs[2])
+  assert.equal(subDurs[3], 7.3)
 })
 
 test('snapshots capture, deduplicate, and atomically restore script & storyboards', async () => {
@@ -201,6 +232,29 @@ test('createZipArchiveBuffer produces valid EOCD footer', () => {
   const zip = createZipArchiveBuffer([{ name: 'hello.txt', data: Buffer.from('world') }])
   assert.equal(zip.readUInt32LE(0), 0x04034b50)
   assert.equal(zip.readUInt32LE(zip.length - 22), 0x06054b50)
+})
+
+test('collapseSharedVideoClips 与 resolveChainedSubtitleDurations 正确去重共享连拍链并分摊字幕时长', async () => {
+  const { collapseSharedVideoClips, resolveChainedSubtitleDurations } = await import('../src/services/ffmpeg-merge.ts')
+  const collapsed = collapseSharedVideoClips([
+    { id: 1, url: 'static/videos/s1.mp4' },
+    { id: 2, url: 'static/videos/chain-2-4.mp4' },
+    { id: 3, url: 'static/videos/chain-2-4.mp4' },
+    { id: 4, url: 'static/videos/chain-2-4.mp4' },
+    { id: 5, url: 'static/videos/s5.mp4' },
+  ])
+  assert.deepEqual(collapsed.map(c => c.id), [1, 2, 5])
+
+  const durs = resolveChainedSubtitleDurations([
+    { url: 'static/videos/s1.mp4', plannedDuration: 7, actualFileDuration: 7.2 },
+    { url: 'static/videos/chain-2-3.mp4', plannedDuration: 10, actualFileDuration: 19.0 },
+    { url: 'static/videos/chain-2-3.mp4', plannedDuration: 9, actualFileDuration: 19.0 },
+    { url: 'static/videos/s4.mp4', plannedDuration: 8, actualFileDuration: 8.1 },
+  ])
+  assert.ok(Math.abs(durs[0] - 7.2) < 1e-6)
+  assert.ok(Math.abs(durs[1] - 10.0) < 1e-6)
+  assert.ok(Math.abs(durs[2] - 9.0) < 1e-6)
+  assert.ok(Math.abs(durs[3] - 8.1) < 1e-6)
 })
 
 test('H3 同规格片段保留视频流和 24fps', { skip: !process.env.H3_TEST_VIDEO_DIR }, async () => {

@@ -120,6 +120,11 @@ export interface VideoGenerationRecord {
   telaVideoVae?: string
   /** Tela 专用：生成后在同一任务内做 2 倍像素超分（如 relayvsr-x2） */
   telaUpscaler?: string
+  /** Tela 专用：潜空间音画续写（--extend）与延迟解码（--decode=off） */
+  telaExtendFrom?: string | null
+  telaExtendFrames?: number | null
+  telaPrefixNoiseAug?: number | null
+  telaDecodeOff?: boolean | null
   telaLoras?: Array<{ absPath: string; strength?: number }> | null
   // ... 其他字段
 }

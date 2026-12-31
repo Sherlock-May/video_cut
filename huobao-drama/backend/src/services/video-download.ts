@@ -49,7 +49,9 @@ export async function downloadVideo(url: string, taskId: number, options: {
   const parsed = new URL(url)
   if (!['http:', 'https:'].includes(parsed.protocol)) throw new VideoDownloadError('download_url', 'Invalid video URL protocol')
   const root = options.root ?? STORAGE_ROOT
-  const dir = path.join(root, 'videos')
+  const isLatent = parsed.pathname.toLowerCase().endsWith('.safetensors')
+  const subDir = isLatent ? 'latents' : 'videos'
+  const dir = path.join(root, subDir)
   await fs.promises.mkdir(dir, { recursive: true })
   const partial = path.join(dir, `task-${taskId}.part`)
   const attempts = options.attempts ?? 3
@@ -76,6 +78,15 @@ export async function downloadVideo(url: string, taskId: number, options: {
         callback(null, chunk)
       } })
       await pipeline(Readable.fromWeb(resp.body as any), validator, fs.createWriteStream(partial), { signal })
+      if (isLatent) {
+        const hdrLen = head.length >= 10 ? Number(head.readBigUInt64LE(0)) : 0
+        if (hdrLen <= 0 || hdrLen > 64 * 1024 * 1024 || head[8] !== 0x7b) {
+          throw new VideoDownloadError('download_format', 'Response is not a valid safetensors latent file')
+        }
+        const name = `task-${taskId}.safetensors`
+        await fs.promises.rename(partial, path.join(dir, name))
+        return `static/latents/${name}`
+      }
       const mp4 = head.length >= 12 && head.toString('ascii', 4, 8) === 'ftyp'
       const webm = head.length >= 4 && head.readUInt32BE(0) === 0x1a45dfa3
       if (!mp4 && !webm) throw new VideoDownloadError('download_format', 'Response is not an MP4 or WebM video')

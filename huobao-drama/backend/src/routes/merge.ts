@@ -4,7 +4,7 @@ import { Hono } from 'hono'
 import { and, eq, isNull } from 'drizzle-orm'
 import { db, schema } from '../db/index.js'
 import { success, badRequest, notFound } from '../utils/response.js'
-import { mergeEpisodeVideos, probeClipStream, resolveTargetCanvas } from '../services/ffmpeg-merge.js'
+import { mergeEpisodeVideos, probeClipStream, resolveChainedSubtitleDurations, resolveTargetCanvas } from '../services/ffmpeg-merge.js'
 import { buildEpisodeSubtitleCues, formatAss, formatSrt } from '../services/subtitle.js'
 import { exportEpisodeJianyingDraft } from '../services/jianying-export.js'
 import { toSnakeCase } from '../utils/transform.js'
@@ -90,21 +90,24 @@ app.get('/episodes/:id/subtitles', async (c) => {
   }
   if (!sbs.length) return badRequest(c, '当前剧集暂无分镜数据')
 
-  const shotInputs = await Promise.all(
+  const probed = await Promise.all(
     sbs.map(async (sb) => {
       const url = sb.videoUrl || sb.composedVideoUrl
-      let durationSec = sb.duration || 5
+      const plannedDuration = sb.duration || 5
+      let actualFileDuration = plannedDuration
       if (url && fs.existsSync(toAbsPath(url))) {
-        const probe = await probeClipStream(toAbsPath(url), durationSec)
-        durationSec = probe.durationSec
+        const probe = await probeClipStream(toAbsPath(url), plannedDuration)
+        actualFileDuration = probe.durationSec
       }
-      return {
-        storyboardNumber: sb.storyboardNumber,
-        description: sb.description,
-        durationSec,
-      }
+      return { sb, url, plannedDuration, actualFileDuration }
     }),
   )
+  const durations = resolveChainedSubtitleDurations(probed)
+  const shotInputs = probed.map((item, idx) => ({
+    storyboardNumber: item.sb.storyboardNumber,
+    description: item.sb.description,
+    durationSec: durations[idx],
+  }))
 
   const cues = buildEpisodeSubtitleCues(shotInputs)
   if (!cues.length) {

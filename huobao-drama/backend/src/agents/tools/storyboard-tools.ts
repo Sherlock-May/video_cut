@@ -183,7 +183,7 @@ const readStoryboardContext = createTool({
     const linkedPropIds = new Set(propLinks.map(link => link.propId))
 
     const visibleCharRows = chars
-      .filter(c => !linkedCharacterIds.size || linkedCharacterIds.has(c.id))
+      .filter(c => !linkedCharacterIds.size || linkedCharacterIds.has(c.id) || (c.name && script.includes(c.name)))
     const stylingsMap = await getStylingsByCharacterIds(visibleCharRows.map(c => c.id))
 
     const characters = visibleCharRows
@@ -219,7 +219,7 @@ const readStoryboardContext = createTool({
       }))
 
     const props = prps
-      .filter(p => !linkedPropIds.size || linkedPropIds.has(p.id))
+      .filter(p => !linkedPropIds.size || linkedPropIds.has(p.id) || (p.name && script.includes(p.name)))
       .map(p => ({
         id: p.id,
         name: p.name,
@@ -337,7 +337,7 @@ const storyboardFields = z.object({
 
 const saveStoryboards = createTool({
   id: 'save_storyboards',
-  description: 'Save storyboards for this episode. Call in small batches of at most 4 storyboards (to avoid long single-call latency and gateway timeouts): the first batch must set replace_existing: true (clears all old storyboards for the episode, then writes), every following batch omits replace_existing (appends). Rows are upserted by shot_number, so overlapping batches and retries never create duplicates. Omit optional unused fields (image_prompt, bgm_prompt, sound_effect, result) unless explicitly requested.',
+  description: 'Save storyboards for this episode. Call in small batches of 2 to 3 storyboards (so each shot keeps rich, cinematic detail without truncating prose or triggering timeouts): the first batch must set replace_existing: true (clears all old storyboards for the episode, then writes), every following batch omits replace_existing (appends). Rows are upserted by shot_number, so overlapping batches and retries never create duplicates. Always include shot_type, angle, movement, image_prompt, sound_effect, atmosphere, description, and video_prompt.',
   inputSchema: z.object({
     replace_existing: z.boolean().optional(),
     storyboards: z.array(storyboardFields),

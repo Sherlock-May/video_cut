@@ -30,11 +30,18 @@ def extend_webui(src, modes):
             raise RuntimeError(f"WebUI 版本不匹配: {name} {anchor}")
         file.write_text(text.replace(anchor, replacement), encoding="utf8")
 
+    replace("types", "export type RenderMode = 'T2VA' | 'FL2VA' | 'Ref2VA' | 'H3-Image' | 'Upscale';",
+            "export type RenderMode = 'T2VA' | 'FL2VA' | 'Ref2VA' | 'H3-Image' | 'Upscale' | 'Decode';")
     replace("types", "export interface RenderRequest {", """export interface RenderRequest {
   djMode?: string;
-  djControl?: string;""")
-    replace("scanner", "  models.defaults = {", "  Object.assign(models, { djModes: " + json.dumps(sorted(modes)) + " });\n  models.defaults = {")
-    replace("serve", "return request.mode !== 'H3-Image'", "return (!request.djMode || request.djMode === 'spectral') && request.mode !== 'H3-Image'")
+  djControl?: string;
+  djExtend?: string;
+  djPrefixNoiseAug?: number;
+  djDecodeOff?: boolean;
+  djDecodeSegments?: string[];""")
+    replace("scanner", "  models.defaults = {", "  Object.assign(models, { djModes: " + json.dumps(sorted(modes | {"extend"})) + " });\n  models.defaults = {")
+    replace("serve", "return request.mode !== 'H3-Image'",
+            "return (!request.djMode || request.djMode === 'spectral') && request.mode !== 'H3-Image' && request.mode !== 'Decode' && !request.djExtend && !request.djDecodeOff")
     # spectral 与 RelayVSR 作为常驻引擎的默认参数，避免每镜冷加载 DiT 与文本编码器（L4 实测冷加载约 80 秒）
     replace("serve", "!request.upscaler && !request.swigluQuant", "(!request.upscaler || /relayvsr/i.test(request.upscaler.model)) && !request.swigluQuant")
     replace("serve", "import { buildLoraArgs, normalizeQuant, validateVaeVideoDecQuant } from './tela-args.js';",
@@ -46,19 +53,79 @@ def extend_webui(src, modes):
   return [...args, ...buildLoraArgs(request.loras)];""")
     # L4 冷加载 FastH3 可能超过两分钟。只放宽启动等待，保留取消和进程退出信号。
     replace("serve", "managed.exited, AbortSignal.timeout(120_000)", "managed.exited, AbortSignal.timeout(600_000)")
+    replace("jobs", "const outputFilename = `${id}.${isImage ? 'png' : 'mp4'}`;",
+            "const outputFilename = `${id}.${request.djDecodeOff ? 'safetensors' : isImage ? 'png' : 'mp4'}`;")
+    replace("storage", "const safeExt = /^\\.[a-z0-9]{1,8}$/.test(extension) ? extension : '.bin';",
+            "const safeExt = /^\\.[a-z0-9]{1,12}$/.test(extension) ? extension : '.bin';")
+    replace("routes/index", "const outputName = /^[^<>:\"/\\\\|?*\\x00-\\x1f]+\\.(?:mp4|png)$/i;",
+            "const outputName = /^[^<>:\"/\\\\|?*\\x00-\\x1f]+\\.(?:mp4|png|safetensors)$/i;")
+    replace("routes/index", "const uploadName = /^[\\da-f]{8}(?:-[\\da-f]{4}){3}-[\\da-f]{12}\\.[a-z0-9]{1,8}$/;",
+            "const uploadName = /^[\\da-f]{8}(?:-[\\da-f]{4}){3}-[\\da-f]{12}\\.[a-z0-9]{1,12}$/;")
+    replace("routes/index", """    const kind = mediaKind(originalName);
+    if (!kind) {
+      upload.file.resume();
+      throw new InputError('Unsupported upload media type');
+    }""", """    const isLatent = originalName.toLowerCase().endsWith('.safetensors');
+    const kind = isLatent ? 'latent' : mediaKind(originalName);
+    if (!kind) {
+      upload.file.resume();
+      throw new InputError('Unsupported upload media type');
+    }""")
+    replace("tela-args", "const mode = choice(value.mode, 'mode', ['T2VA', 'FL2VA', 'Ref2VA', 'H3-Image', 'Upscale']);",
+            "const mode = choice(value.mode, 'mode', ['T2VA', 'FL2VA', 'Ref2VA', 'H3-Image', 'Upscale', 'Decode']);")
+    replace("tela-args", "const prompt = value.prompt === undefined && mode === 'Upscale' ? '' : string(value.prompt, 'prompt');",
+            "const prompt = value.prompt === undefined && (mode === 'Upscale' || mode === 'Decode') ? '' : string(value.prompt, 'prompt');")
+    replace("tela-args", "if (mode !== 'Upscale' && !prompt.trim() && !shots?.length) throw new InputError('Prompt is required');",
+            """if (mode === 'Decode') {
+    const segs = list(value.djDecodeSegments, 'djDecodeSegments', v => absolute(v, 'decode segment'));
+    if (!segs?.length || !segs.every(s => s.toLowerCase().endsWith('.safetensors'))) throw new InputError('Decode requires .safetensors segments');
+    const request: RenderRequest = { mode, prompt: '', width: 32, height: 32, frames: 5, djDecodeSegments: segs };
+    if (value.crf !== undefined) request.crf = number(value.crf, 'crf', 0, 51);
+    if (value.vramBudget !== undefined) request.vramBudget = choice(value.vramBudget, 'vramBudget', vramBudgets);
+    return request;
+  }
+  if (mode !== 'Upscale' && !prompt.trim() && !shots?.length) throw new InputError('Prompt is required');""")
+    replace("tela-args", "if (!request.firstFrame) throw new InputError('FL2VA requires firstFrame');",
+            "if (!request.firstFrame && !value.djExtend) throw new InputError('FL2VA requires firstFrame or djExtend');")
     replace("tela-args", "  request.loras = list", """
   if (value.djMode !== undefined) {
     request.djMode = choice(value.djMode, 'djMode', ['pi2', 'pi4', 'spectral', 'fp16', 'control', 'tao']);
     if (request.djMode === 'control') request.djControl = visualPath(value.djControl, 'djControl', false);
   }
+  if (value.djExtend !== undefined) {
+    const ext = string(value.djExtend, 'djExtend').trim();
+    if (!isAbsolute(ext)) throw new InputError('djExtend must be an absolute path');
+    request.djExtend = ext;
+  }
+  if (value.djPrefixNoiseAug !== undefined) request.djPrefixNoiseAug = number(value.djPrefixNoiseAug, 'djPrefixNoiseAug', 0, 0.5, false);
+  if (value.djDecodeOff !== undefined) {
+    if (typeof value.djDecodeOff !== 'boolean') throw new InputError('Invalid djDecodeOff');
+    request.djDecodeOff = value.djDecodeOff;
+  }
   request.loras = list""")
+    replace("tela-args", "  if (request.mode === 'Upscale') {", """  if (request.mode === 'Decode') {
+    const segs = request.djDecodeSegments!;
+    return [
+      'decode', '--models', config.modelsDir,
+      '--vram-budget', request.vramBudget ?? config.defaultVramBudget,
+      '--crf', String(request.crf ?? 15),
+      segs[0]!, ...segs.slice(1).map(s => `${s}:overlap=auto`),
+      '-o', files.outputPath,
+    ];
+  }
+  if (request.mode === 'Upscale') {""")
     replace("tela-args", "  args.push(...buildLoraArgs(request.loras));", """
   const h3 = '/content/tela-models/';
+  if (request.djExtend) args.push('--extend', request.djExtend);
+  if (request.djPrefixNoiseAug !== undefined) args.push('--prefix-noise-aug', String(request.djPrefixNoiseAug));
+  if (request.djDecodeOff) args.push('--decode=off');
   switch (request.djMode) {
     case 'pi2': case 'pi4':
       args.push('--shift', '12/3', '--dwd-adapter', h3 + 'loras/pi_h3_1_5_' + request.djMode.slice(-1) + 'step_dwd_adapter_int8_convrot.safetensors');
       break;
-    case 'spectral': args.push('--spectral', 'speed'); break;
+    case 'spectral':
+      if (!request.djExtend) args.push('--spectral', 'speed');
+      break;
     case 'fp16': args.push('--quant', 'vae-video-dec=fp16'); break;
     case 'control':
       args.push('--controlnet', h3 + 'model_patches/minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors', '--control', request.djControl!);
@@ -96,9 +163,14 @@ run("node -v && npm -v")
 if shutil.which("ffmpeg") is None:
     run("apt-get update -qq && apt-get install -y -qq ffmpeg")
 
-# 4. 安装 sfumato-ai/tela 官方 Linux 引擎
-if not Path("/root/.local/bin/tela").exists() and shutil.which("tela") is None:
-    run("curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | TELA_VERSION=v0.5.26 sh")
+# 4. 安装 sfumato-ai/tela 官方 Linux 引擎（v0.6.3 起原生支持 --extend + --decode=off + tela decode）
+tela_bin = shutil.which("tela") or "/root/.local/bin/tela"
+need_tela_install = not Path(tela_bin).exists()
+if not need_tela_install:
+    cur_ver = subprocess.check_output(f"{tela_bin} --version", shell=True, text=True)
+    need_tela_install = "0.6.3" not in cur_ver
+if need_tela_install:
+    run("curl -fsSL https://raw.githubusercontent.com/sfumato-ai/tela/main/install.sh | TELA_VERSION=v0.6.3 sh")
 tela_bin = shutil.which("tela") or "/root/.local/bin/tela"
 assert Path(tela_bin).exists(), f"未找到 tela 二进制: {tela_bin}"
 run(f"{tela_bin} --version")
@@ -113,7 +185,7 @@ if not webui_dir.exists():
 if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=webui_dir, text=True).strip() != revision:
     raise RuntimeError("WebUI 版本不匹配")
 src = webui_dir / "server/src"
-for name in ("types", "scanner", "serve", "tela-args"):
+for name in ("types", "scanner", "serve", "tela-args", "jobs", "storage", "routes/index"):
     (src / f"{name}.ts").write_bytes(subprocess.check_output(["git", "show", f"HEAD:server/src/{name}.ts"], cwd=webui_dir))
 extend_webui(src, (modules - {"image"}) | {"spectral"})
 server = webui_dir / "server"
